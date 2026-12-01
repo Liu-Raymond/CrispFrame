@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from crispframe.ffutils import ffmpeg
-from crispframe.verify import verify_output
+from crispframe.verify import fps_match, probe_stream_meta, verify_output
 
 
 def _make_src(dirpath: Path) -> Path:
@@ -87,6 +87,41 @@ def main() -> int:
         # 5. 取消路径
         r = verify_output(out, None, cancel_check=lambda: True)
         cases.append(("取消路径", r.canceled and not r.ok))
+
+        # 6. 59.94fps 源 → MKV 产物：容器帧率估算伪差不误判。
+        #    源用精确时基的 MP4（显示精确 60000/1001，对应用户被外部 muxer 封装的
+        #    源片）；MKV 产物经毫秒时间戳往返只能读出 19001/317（纯 remux 亦然）——
+        #    字符串全等必然误杀（旧代码下本用例失败），2026-11-23 用户源片验证不过的根因
+        ntsc_mp4 = d / "ntsc_src.mp4"
+        subprocess.run(
+            [ffmpeg(), "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=60000/1001:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+             "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+             "-crf", "28", "-c:a", "aac", "-shortest", str(ntsc_mp4)],
+            check=True)
+        cases.append(("59.94 源显示精确分数（前提）",
+                      probe_stream_meta(ntsc_mp4)["r_frame_rate"] == "60000/1001"))
+        out_ntsc = _transcode(ntsc_mp4, d / "ntsc.mkv", "-c:v", "libx264",
+                              "-preset", "ultrafast", "-crf", "30",
+                              "-c:a", "copy")
+        cases.append(("59.94fps 容器伪差不误判",
+                      verify_output(out_ntsc, ntsc_mp4, strict_metadata=True).ok))
+
+        # 7. 真实帧率变化（59.94 → 60）仍被 strict 检出
+        out60 = _transcode(ntsc_mp4, d / "fps60.mkv", "-r", "60",
+                           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                           "-c:a", "copy")
+        cases.append(("真实帧率变化检出",
+                      not verify_output(out60, ntsc_mp4, strict_metadata=True).ok))
+
+        # 8. fps_match 数值语义：伪差分数放行 / 真实差异拒绝 / 未知值回退
+        cases.append(("fps_match 数值比对",
+                      fps_match("19001/317", "60000/1001")
+                      and fps_match("29011/242", "120000/1001")
+                      and not fps_match("60/1", "60000/1001")
+                      and not fps_match("24000/1001", "30000/1001")
+                      and fps_match("0/0", "0/0")))
 
     failed = [name for name, ok in cases if not ok]
     for name, ok in cases:

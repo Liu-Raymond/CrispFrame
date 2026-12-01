@@ -4,7 +4,8 @@
 隐私原则：只读元数据与解码错误流，永不抽帧/截图/读取画面内容。
 
 - 体积对比只做报告不判失败（容器/码率差异巨大是正常现象）。
-- 元数据核对：分辨率/帧率/像素格式逐项比对 + 时长误差 <0.5s（丢尾/掉帧检测）。
+- 元数据核对：分辨率/像素格式逐项比对 + 帧率数值比对（0.01fps 容差）+
+  时长误差 <0.5s（丢尾/掉帧检测）。
   strict_metadata=False 时跳过逐项比对只查时长——增强产物（超分/插帧/平滑）
   的分辨率与帧率会合理变化，逐项比对无意义。
 - 全量解码查错：`-v error -f null -` 逐帧解码全片，抽样探测会漏检，必须全量。
@@ -29,6 +30,32 @@ def human_size(n: int) -> str:
             return f"{b:.2f} {unit}"
         b /= 1024
     return f"{b:.2f} TB"
+
+
+# 帧率数值比对容差（fps）。MKV 毫秒级时间戳无法精确表达高分母帧率：
+# 60000/1001（59.94）经 ffmpeg 帧率估算会读成 19001/317，120000/1001 读成
+# 29011/242——连 `-c copy` 纯 remux 也一样（2026-11-23 各档位实测，误差
+# ≤1e-4 fps），这是容器的表达精度极限，不是内容帧率变了。真实帧率变化
+# 最小也有 0.024fps（23.976↔24），0.01fps 容差可安全区分两者。
+FPS_TOLERANCE = 0.01
+
+
+def fps_value(r_frame_rate: str) -> float | None:
+    """'num/den' → 帧率数值；'0/0' 等无效值返回 None（未知帧率）。"""
+    try:
+        num, _, den = r_frame_rate.partition("/")
+        f = float(num) / float(den or 1)
+        return f if f > 0 else None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def fps_match(a: str, b: str) -> bool:
+    """帧率一致性：按数值比较（FPS_TOLERANCE 容差）；无法解析时退回字符串比对。"""
+    fa, fb = fps_value(a), fps_value(b)
+    if fa is None or fb is None:
+        return a == b
+    return abs(fa - fb) < FPS_TOLERANCE
 
 
 @dataclass
@@ -177,10 +204,10 @@ def verify_output(
         src_meta = probe_stream_meta(Path(src))
         r.lines.append(f"源片: {_meta_line(src_meta, r.src_duration)}")
         if strict_metadata:
-            same = (int(meta["width"]), int(meta["height"]),
-                    meta["r_frame_rate"], meta["pix_fmt"]) == \
+            same = (int(meta["width"]), int(meta["height"]), meta["pix_fmt"]) == \
                    (int(src_meta["width"]), int(src_meta["height"]),
-                    src_meta["r_frame_rate"], src_meta["pix_fmt"])
+                    src_meta["pix_fmt"]) and fps_match(meta["r_frame_rate"],
+                                                       src_meta["r_frame_rate"])
             r.lines.append("✓ 分辨率/帧率/像素格式一致" if same
                            else "✗ 分辨率/帧率/像素格式不一致")
             if not same:
