@@ -52,6 +52,58 @@ python -m crispframe 源.mkv --verify-only 成品.mkv    # 只验证已有成品
 
 8K 级分辨率（宽×高 ≥ 20M 像素，如 4K×2 直出）会自动上调 preset ≥5——SVT-AV1 上游限制。
 
+## HTTP API（批量自动化）
+
+**完整文档见 [API.md](API.md)**（端点详解 / 状态机 / 错误码 / 完整示例）。
+
+GUI 存档页勾选「API 服务」即在本机起 REST 服务（默认端口 8366，仅监听
+127.0.0.1，局域网不可访问）。其他程序提交文件列表即可批量压缩：任务与 GUI
+共用同一引擎串行执行（编码中提交自动排队），GUI 日志区实时可见，任务运行中
+关窗缩托盘后 API 照常可用。
+
+| 端点 | 说明 |
+|---|---|
+| `GET /health` | 服务/版本/队列状态 |
+| `POST /jobs` | `{"files": [...], "crf"?: 30, "container"?: "matroska"}` → 202 |
+| `GET /jobs` · `GET /jobs/{id}` | 任务列表 / 详情（state、进度秒、fps、终态原因） |
+| `POST /jobs/{id}/cancel` | 取消（排队移除；编码中只终止该文件，批内其余继续） |
+| `POST /queue/pause` · `POST /queue/resume` | 暂停引擎（分片保留）/ 恢复（paused 任务自动重排队续跑） |
+
+任务状态：`queued → running → done / failed / skipped / canceled / paused`。
+语义与手动存档一致：输出落源片目录 `*.cf.archive-crfN.ext`、编码后自动三项
+验证、未过验证删产物；**重提交同一源片 = 分片断点续跑**；成品已存在则
+skipped 不重压（天然幂等）。
+
+curl 示例：
+
+```bash
+curl -X POST http://127.0.0.1:8366/jobs -H "Content-Type: application/json" \
+     -d '{"files": ["D:/videos/a.mkv", "D:/videos/b.mp4"], "crf": 30}'
+curl http://127.0.0.1:8366/jobs/1
+```
+
+Python 示例：
+
+```python
+import http.client, json, time
+
+def api(method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", 8366, timeout=30)
+    c.request(method, path, json.dumps(body) if body else None,
+              {"Content-Type": "application/json"} if body else {})
+    r = c.getresponse(); data = json.loads(r.read()); c.close()
+    return r.status, data
+
+st, resp = api("POST", "/jobs", {"files": ["D:/videos/a.mkv", "D:/videos/b.mp4"]})
+while any(j["state"] in ("queued", "running") for j in api("GET", "/jobs")[1]["jobs"]):
+    time.sleep(5)
+for j in api("GET", "/jobs")[1]["jobs"]:
+    print(j["path"], j["state"], j["message"])
+```
+
+注：API 任务簿在软件会话内存中，重启软件后旧任务 id 失效（重新提交即可续跑）；
+「完成后关机」复选框对 API 批次同样生效（整个队列排空才计时）。
+
 ## 实测参考
 
 | 源 | 产物 | 压缩比 |
@@ -65,12 +117,12 @@ python -m crispframe 源.mkv --verify-only 成品.mkv    # 只验证已有成品
 ## 目录结构
 
 ```
-crispframe/        包（cli / codec / pipeline / verify / ffutils）
-archive_page.py    存档 GUI 页
+crispframe/        包（cli / codec / pipeline / verify / ffutils / api_server）
+archive_page.py    存档 GUI 页（含 API 服务开关与任务调度）
 gui.py             应用壳
 make_dist.py       便携包构建
 launcher/          Windows 启动器
-tests/             测试（verify / svt8k 预检 / 自愈重试）
+tests/             测试（verify / api / 分段 / 自愈重试 / 托盘保活 / 关机）
 ```
 
 ## 已知限制

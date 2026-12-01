@@ -10,18 +10,22 @@ passthrough）与 crispframe.verify（体积/元数据/全量解码查错）。
 """
 from __future__ import annotations
 
+import queue
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                                QListWidget, QPushButton, QProgressBar, QSlider,
-                               QTextEdit, QVBoxLayout, QWidget)
+                               QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 from crispframe import affinity
+from crispframe.api_server import (CALL_TIMEOUT, ApiError, ApiServer,
+                                   JobRegistry, TERMINAL_STATES)
 from crispframe.archive_job import parts_dir, run_segmented
 from crispframe.codec import (VIDEO_CONTAINERS, available_containers,
                               archive_pix_fmt, CodecSettings)
@@ -52,6 +56,7 @@ class ArchiveWorker(QThread):
     taskProgress = Signal(str, int, int)   # 文件名, done, total（编码/验证统一为秒）
     fpsTick = Signal(float)                # 整片实时帧率（2s 节流）
     log = Signal(str)
+    fileStarted = Signal(str)              # 全路径（API 任务簿按全路径记账）
     fileDone = Signal(str, bool, str)      # 文件名, 成功, 消息
     allDone = Signal(bool, str)
 
@@ -62,13 +67,18 @@ class ArchiveWorker(QThread):
         self.crf = crf
         self.container = container
         self.affinity_ids = affinity_ids   # None=不干预；list=逐核勾选集合
-        self._cancel = False               # 放弃：终止当前段并删分片
+        self._cancel = False               # 放弃：终止当前段并删分片（整批）
+        self._cancel_path: Path | None = None   # API 逐文件取消：只终止该文件
         self._pause = False                # 暂停：当前段跑完（或被立即终止）后保留分片
         self._halt = False                 # 托盘退出软停：暂停语义 + 跳过剩余文件
         self._proc = None                  # 当前段 ffmpeg 进程（相关性切换用）
 
     def cancel(self):
         self._cancel = True
+
+    def cancel_file(self, path: Path):
+        """API 逐文件取消：只终止该文件（残件删除），批内其余文件继续。"""
+        self._cancel_path = Path(path)
 
     def halt(self):
         """托盘退出软停：走暂停路径（终止当前段/等段界），完成后跳过剩余文件。"""
@@ -106,6 +116,7 @@ class ArchiveWorker(QThread):
                 self.fileDone.emit(src.name, False, "已放弃")
                 ok_all = False
                 continue
+            self.fileStarted.emit(str(src))
             try:
                 if not self._process_one(src, info):
                     ok_all = False
@@ -124,6 +135,14 @@ class ArchiveWorker(QThread):
 
     def _on_proc(self, proc):
         self._proc = proc
+        if self._pause:
+            # 暂停/软停在 ffmpeg 启动前落下的竞态：段循环顶部的 pause_check 已
+            # 跳过，必须等进程一起来就补终止（否则首段会跑完整段才暂停）
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            return
         if self.affinity_ids:
             affinity.apply(proc, self.affinity_ids)
 
@@ -164,7 +183,7 @@ class ArchiveWorker(QThread):
         try:
             result = run_segmented(
                 info, src, out, cs,
-                cancel_check=lambda: self._cancel,
+                cancel_check=lambda: self._cancel or self._cancel_path == src,
                 pause_check=lambda: self._pause,
                 progress_cb=lambda d, t: self.taskProgress.emit(src.name, int(d), int(t)),
                 fps_cb=lambda fps: self.fpsTick.emit(fps),
@@ -206,7 +225,7 @@ class ArchiveWorker(QThread):
         vr = verify_output(
             out, src, strict_metadata=True,
             progress_callback=lambda dn, t: self.taskProgress.emit(src.name, dn, t),
-            cancel_check=lambda: self._cancel)
+            cancel_check=lambda: self._cancel or self._cancel_path == src)
         for line in vr.lines + vr.failures:
             self.log.emit("  " + line)
         if vr.canceled:
@@ -224,6 +243,24 @@ def run_seg_secs() -> int:
 
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".ts", ".m2ts", ".flv"}
+
+
+@dataclass
+class _ApiGroup:
+    """一次 API 批量提交 = 一个分组（组内同 crf/container，组间串行调度）。"""
+    id: int
+    crf: int
+    container: str
+    entries: list                 # [job_id, Path, VideoInfo|None]
+    probing: int = 0              # 未完成探测的条数；归零才可调度
+
+
+class _ApiBridge(QObject):
+    """HTTP 线程 → GUI 线程：跨线程信号自动走队列投递，槽内写任务簿/开 Worker。"""
+    submitRequested = Signal(object, object)   # payload, result_q
+    cancelRequested = Signal(object, object)   # job_id, result_q
+    pauseRequested = Signal(object)            # result_q
+    resumeRequested = Signal(object)           # result_q
 
 
 class AffinityDialog(QDialog):
@@ -328,6 +365,22 @@ class ArchivePage(QWidget):
         self._affinity_ids: list[int] | None = None   # None=不干预
         self.setAcceptDrops(True)
 
+        # —— API 服务状态（开关在下方 UI 行；引擎与手动任务共用） ——
+        self.registry = JobRegistry()
+        self.api_server: ApiServer | None = None
+        self._bridge = _ApiBridge()
+        self._bridge.submitRequested.connect(self._api_do_submit)
+        self._bridge.cancelRequested.connect(self._api_do_cancel)
+        self._bridge.pauseRequested.connect(self._api_do_pause)
+        self._bridge.resumeRequested.connect(self._api_do_resume)
+        self._api_groups: list[_ApiGroup] = []     # 待调度的 API 分组（FIFO）
+        self._api_seq = 0
+        self._api_active_group: _ApiGroup | None = None
+        self._api_current: Path | None = None      # worker 正在处理的文件
+        self._api_job_by_path: dict[Path, int] = {}   # 活动组内 全路径→job_id
+        self._queue_paused = False                 # 引擎级暂停：冻结 API 队列调度
+        self._api_stopping = False                 # 托盘退出软停：不再启动后续组
+
         v = QVBoxLayout(self)
         v.setContentsMargins(48, 32, 48, 24)
         title = QLabel("存档压缩")
@@ -390,6 +443,24 @@ class ArchivePage(QWidget):
         self.tip.setStyleSheet("color:#8a8f98;font-size:11px;")
         self.tip.setWordWrap(True)
         v.addWidget(self.tip)
+
+        arow = QHBoxLayout()
+        self.api_cb = QCheckBox("API 服务")
+        self.api_cb.setToolTip("本机 REST 服务：其他程序提交视频批量压缩、查询进度\n"
+                               "（仅监听 127.0.0.1，局域网不可访问）")
+        self.api_cb.toggled.connect(self._api_toggle)
+        arow.addWidget(self.api_cb)
+        arow.addWidget(QLabel("端口"))
+        self.api_port = QSpinBox()
+        self.api_port.setRange(1024, 65535)
+        self.api_port.setValue(8366)
+        self.api_port.setEnabled(False)
+        arow.addWidget(self.api_port)
+        self.api_status = QLabel("未启用")
+        self.api_status.setStyleSheet("color:#8a8f98;")
+        arow.addWidget(self.api_status)
+        arow.addStretch()
+        v.addLayout(arow)
 
         bar = QHBoxLayout()
         clear = QPushButton("清空列表")
@@ -513,13 +584,26 @@ class ArchivePage(QWidget):
         self.drop.setVisible(True)
 
     def is_busy(self) -> bool:
-        """主窗口托盘保活判断：任务运行中 = True。"""
-        return self.worker is not None
+        """主窗口托盘保活判断：任务运行中或 API 队列有待跑组 = True。"""
+        return self.worker is not None or bool(self._api_groups)
 
     def halt(self):
-        """托盘退出软停（主窗口调用）：当前段结束后停止，分片保留可续跑。"""
+        """托盘退出软停（主窗口调用）：当前段结束后停止，分片保留可续跑；
+        API 待跑分组一并取消（重开软件重新提交即可从分片续跑）。"""
+        self._api_stopping = True
+        for g in self._api_groups:
+            for e in g.entries:
+                r = self.registry.get(e[0])
+                if r and r.state in ("queued", "running"):
+                    self.registry.finish(e[0], "canceled", "应用退出，任务未执行")
+        self._api_groups.clear()
+        self._api_sync_status()
         if self.worker:
             self.worker.halt()
+        else:
+            # 引擎空闲（只有排队组被清）：不会有 allDone 回来，必须直发终结
+            # 信号，否则 gui.py 的 _quit_pending 永不解锁、退出按钮永久卡死
+            self.allDone.emit(False, "已停止（队列已清空）")
 
     def _sync_buttons(self):
         busy = self.worker is not None
@@ -564,28 +648,67 @@ class ArchivePage(QWidget):
         """实时帧率上顶层窗口标题（ArchivePage 是中央控件，自身标题不可见）。"""
         self.window().setWindowTitle(
             f"CrispFrame — 存档中 · 实时 {fps:.1f} 帧/s")
+        j = self._api_job_by_path.get(self._api_current) \
+            if self._api_current is not None else None
+        if j is not None:
+            self.registry.set_fps(j, fps)
+
+    def _on_task_progress(self, name: str, dn: int, t: int):
+        if t:
+            self.bar.setMaximum(t)
+            self.bar.setValue(dn)
+        j = self._api_job_by_path.get(self._api_current) \
+            if self._api_current is not None else None
+        if j is not None:
+            self.registry.set_progress(j, dn, t)
 
     def _start(self):
         if self.worker or not self._items:
             return
-        self.worker = ArchiveWorker(list(self._items), self.crf_slider.value(),
-                                    self._container_key(),
+        self._queue_paused = False         # 手动开始 = 显式恢复引擎
+        self._api_begin_worker(list(self._items), self.crf_slider.value(),
+                               self._container_key())
+
+    def _api_begin_worker(self, items: list[tuple[Path, VideoInfo]],
+                          crf: int, container: str):
+        """手动/API 共用的 Worker 启动与信号接线。"""
+        self._cancel_shutdown(silent=True)
+        self._base_title = self.window().windowTitle()
+        self._api_current = None
+        self.worker = ArchiveWorker(items, crf, container,
                                     affinity_ids=self._affinity_ids)
-        self.worker.taskProgress.connect(
-            lambda name, dn, t: (self.bar.setMaximum(t),
-                                 self.bar.setValue(dn)) if t else None)
+        self.worker.taskProgress.connect(self._on_task_progress)
         self.worker.fpsTick.connect(self._on_fps)
         self.worker.log.connect(self.log_box.append)
+        self.worker.fileStarted.connect(self._on_file_started)
         self.worker.fileDone.connect(self._on_file_done)
         self.worker.allDone.connect(self._on_all_done)
         self.worker.taskProgress.connect(self.taskProgress)   # 上浮（托盘 tooltip）
-        self._cancel_shutdown(silent=True)
-        self._base_title = self.window().windowTitle()
         self._sync_buttons()
         self.bar.setValue(0)
         self.worker.start()
 
+    def _on_file_started(self, path_str: str):
+        self._api_current = Path(path_str)
+        j = self._api_job_by_path.get(self._api_current)
+        if j is not None:
+            r = self.registry.get(j)
+            if r is not None and r.state == "queued":   # 已取消的任务不复活
+                self.registry.mark_running(j)
+
     def _on_file_done(self, name: str, ok: bool, msg: str):
+        # API 任务簿记账（按全路径；fileDone 信号只有 basename，借 _api_current 对上）
+        if self._api_current is not None and self._api_current.name == name:
+            j = self._api_job_by_path.pop(self._api_current, None)
+            if j is not None:
+                state = ("done" if ok else
+                         "paused" if "暂停" in msg else
+                         "canceled" if "放弃" in msg else
+                         "skipped" if ("输出已存在" in msg or "像素格式" in msg)
+                         else "failed")
+                self.registry.finish(j, state, msg)
+            self._api_current = None
+            self._api_sync_status()
         if ok:
             # 完成的文件移出列表（产物已落盘），未完成的留在列表便于重跑
             p = Path(name)
@@ -601,9 +724,27 @@ class ArchivePage(QWidget):
         self.bar.setValue(0)
         self.window().setWindowTitle(getattr(self, "_base_title", "CrispFrame — 视频归档压缩"))
         self.start_btn.setText("开始存档")
+        # 活动组收尾：没跑到的文件统一取消。暂停时剩余文件会被逐个置 paused
+        # （worker 循环逐个在段界退出），落在 paused_records 里由恢复路径重排；
+        # 此处 remaining 只剩 halt 跳过/异常残留
+        g, self._api_active_group = self._api_active_group, None
+        if g is not None:
+            for e in g.entries:
+                r = self.registry.get(e[0])
+                if r and r.state in ("queued", "running"):
+                    self._api_job_by_path.pop(e[1], None)
+                    self.registry.finish(e[0], "canceled", "任务已停止")
+        if not self._queue_paused and not self._api_stopping:
+            # 排空窗口里 resume 迟到的 paused 任务一并重排（Reviewer M2）；
+            # 手动批次结束（点过开始=显式恢复引擎）同样让位给排队组
+            self._api_requeue_paused()
+            self._api_maybe_start()
         self.allDone.emit(ok, msg)          # 上浮（气泡通知/托盘退出排空）
-        if ok and self.shutdown_cb.isChecked():
+        # 整个队列排空（无待跑组且未拉起下一组）才算"全部完成"，才允许关机倒计时
+        if (ok and not self._api_groups and self.worker is None
+                and self.shutdown_cb.isChecked()):
             self._begin_shutdown_countdown()
+        self._api_sync_status()
 
     # —— 自动关机 ——
     def _begin_shutdown_countdown(self, seconds: int = 60):
@@ -638,6 +779,243 @@ class ArchivePage(QWidget):
         if not silent:
             self.log_box.append("已取消自动关机")
 
+    # —— API 服务（HTTP 桥接 + 分组调度；服务本体在 crispframe.api_server） ——
+    def _api_toggle(self, checked: bool):
+        if checked:
+            self.api_port.setEnabled(False)
+            try:
+                self._api_start_server(self.api_port.value())
+            except OSError as e:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.critical(self, "API 服务", f"端口绑定失败（可能被占用）：{e}")
+                self.api_cb.blockSignals(True)
+                self.api_cb.setChecked(False)
+                self.api_cb.blockSignals(False)
+                self.api_port.setEnabled(True)
+        else:
+            if self.api_server is not None:
+                self.api_server.stop()
+                self.api_server = None
+            self.api_port.setEnabled(True)
+            self.api_status.setText("未启用")
+
+    def _api_start_server(self, port: int):
+        """启 HTTP 服务（port=0 → 系统分配临时端口，测试用）。"""
+        srv = ApiServer(
+            port, self.registry,
+            submit_cb=self._blocking_cb(self._bridge.submitRequested),
+            cancel_cb=self._blocking_cb(self._bridge.cancelRequested),
+            pause_cb=self._blocking_cb(self._bridge.pauseRequested),
+            resume_cb=self._blocking_cb(self._bridge.resumeRequested))
+        srv.start()
+        self.api_server = srv
+        self._api_sync_status()
+
+    def _blocking_cb(self, signal):
+        """HTTP 线程调用：发队列信号给 GUI 线程并阻塞等结果（ApiError 原样上抛）。"""
+        def cb(*args):
+            q: queue.Queue = queue.Queue(1)
+            signal.emit(*args, q)
+            try:
+                result = q.get(timeout=CALL_TIMEOUT)
+            except queue.Empty as e:
+                raise TimeoutError(f"GUI 线程 {CALL_TIMEOUT}s 未响应") from e
+            if isinstance(result, ApiError):
+                raise result
+            return result
+        return cb
+
+    def _api_do_submit(self, payload, result_q):
+        resp = None
+        try:
+            resp = self._api_submit(payload)
+        except Exception as e:  # noqa: BLE001
+            resp = e if isinstance(e, ApiError) else ApiError(500, str(e))
+        result_q.put(resp)
+
+    def _api_submit(self, payload: dict) -> dict:
+        """提交批量（GUI 线程）：文件系统级预检 → 建任务 → 入组 → 探测 → 调度。"""
+        if self._api_stopping:
+            raise ApiError(409, "应用正在退出，不再接受新任务")
+        crf = int(payload.get("crf", 30))
+        container = payload.get("container", "matroska")
+        files = [Path(f) for f in payload["files"]]
+        ext = VIDEO_CONTAINERS[container]["ext"]
+        self._api_seq += 1
+        group = _ApiGroup(self._api_seq, crf, container, [])
+        jobs, skipped = [], []
+        active = self.registry.active_paths()
+        gui_paths = {x[0] for x in self._items} | self._probing
+        seen: set[str] = set()
+        for p in files:
+            sp = str(p)
+            reason = None
+            if not p.exists():
+                reason = "文件不存在"
+            elif p.suffix.lower() not in VIDEO_EXTS:
+                reason = f"不支持的扩展名：{p.suffix or '（无）'}"
+            elif sp in seen:
+                reason = "同批次内重复路径"
+            elif sp in active or p in gui_paths:
+                reason = "已在本会话队列/列表中"
+            elif p.with_name(f"{p.stem}.cf.archive-crf{crf}{ext}").exists():
+                reason = "输出已存在（此前已归档成功，不重复压缩）"
+            if reason:
+                skipped.append({"path": sp, "reason": reason})
+                continue
+            seen.add(sp)
+            jid = self.registry.create(sp, group.id, crf, container)
+            group.entries.append([jid, p, None])
+            group.probing += 1
+            rec = self.registry.get(jid)
+            jobs.append(rec.to_dict() if rec else {"id": jid, "path": sp})
+            self._api_probe(group, jid, p)
+        if group.entries:
+            self._api_groups.append(group)
+            self._api_maybe_start()
+        self._api_sync_status()
+        return {"group_id": group.id, "jobs": jobs, "skipped": skipped}
+
+    def _api_probe(self, group: _ApiGroup, jid: int, p: Path):
+        """入组条目的轻量探测（VideoInfo 是 Worker 启动的必要条件）。"""
+        w = ProbeWorker([p])
+        self._probe_workers.append(w)
+        w.probed.connect(lambda ps, info, err, g=group, j=jid:
+                         self._on_api_probed(g, j, Path(ps), info, err))
+        w.finished.connect(
+            lambda w=w: self._probe_workers.remove(w) if w in self._probe_workers else None)
+        w.start()
+
+    def _on_api_probed(self, group: _ApiGroup, jid: int, p: Path, info, err: str):
+        r = self.registry.get(jid)
+        if r is not None and r.state == "queued":
+            if err:
+                self.registry.finish(jid, "failed", err)
+                self.log_box.append(f"[API 跳过] {p.name}: {err}")
+            else:
+                for e in group.entries:
+                    if e[0] == jid:
+                        e[2] = info
+                        break
+        # probing 计数无条件递减：任务可能在探测期间被取消/接管（守卫只跳过
+        # 记账）——漏减会让分组永远"探测中"，堵死整条调度队列
+        group.probing -= 1
+        if group.probing <= 0 and group in self._api_groups:
+            self._api_maybe_start()
+        self._api_sync_status()
+
+    def _api_maybe_start(self):
+        """空闲且未暂停时调度队首就绪组（严格 FIFO）。"""
+        if self._api_stopping or self.worker is not None or self._queue_paused:
+            return
+        while self._api_groups:
+            g = self._api_groups[0]
+            if g.probing > 0:
+                return                  # 队首仍在探测：等待，不越队
+            self._api_groups.pop(0)
+            live = [e for e in g.entries
+                    if (r := self.registry.get(e[0])) and r.state == "queued"]
+            if not live:
+                continue                # 全部被取消/失败：丢弃空组
+            for jid, p, _info in live:
+                self._api_job_by_path[p] = jid
+            self._api_active_group = g
+            self.log_box.append(f"— API 批次 #{g.id} 开始（{len(live)} 个文件，"
+                                f"crf{g.crf} → {VIDEO_CONTAINERS[g.container]['ext']}）—")
+            self._api_begin_worker([(p, info) for _j, p, info in live],
+                                   g.crf, g.container)
+            return
+
+    def _api_do_cancel(self, job_id, result_q):
+        resp = None
+        try:
+            resp = self._api_cancel(int(job_id))
+        except Exception as e:  # noqa: BLE001
+            resp = e if isinstance(e, ApiError) else ApiError(500, str(e))
+        result_q.put(resp)
+
+    def _api_cancel(self, jid: int) -> dict:
+        rec = self.registry.get(jid)
+        if rec is None:
+            raise ApiError(404, f"任务不存在：{jid}")
+        if rec.state in TERMINAL_STATES:
+            raise ApiError(409, f"任务已结束（{rec.state}），无法取消")
+        if rec.state == "running":
+            # 只终止该文件（残件随 PassthroughCanceled 删除），批内其余继续——
+            # fileDone 稍后到达会重复 finish 同一任务，幂等无害
+            if self.worker is not None:
+                self.worker.cancel_file(Path(rec.path))
+        else:
+            g_hit = False
+            for g in self._api_groups:
+                before = len(g.entries)
+                g.entries = [e for e in g.entries if e[0] != jid]
+                if len(g.entries) != before:
+                    g_hit = True
+                    break
+            # 活动批次内尚未轮到的任务：不在待跑组里，必须转 cancel_file——
+            # worker 循环到达时 cancel_check 立即成立（残件即删，不编码），
+            # 否则任务会在标记 canceled 后"复活"跑完（Reviewer HIGH 实证）
+            if (not g_hit and rec.state == "queued"
+                    and self._api_active_group is not None
+                    and self.worker is not None):
+                self.worker.cancel_file(Path(rec.path))
+        self.registry.finish(jid, "canceled", "已取消")
+        self._api_sync_status()
+        return {"id": jid, "state": "canceled"}
+
+    def _api_do_pause(self, result_q):
+        self._pause()                    # 与手动暂停同一语义：终止当前段 + 冻结引擎
+        result_q.put({"paused": True})
+
+    def _api_do_resume(self, result_q):
+        resp = None
+        try:
+            resp = self._api_resume()
+        except Exception as e:  # noqa: BLE001
+            resp = e if isinstance(e, ApiError) else ApiError(500, str(e))
+        result_q.put(resp)
+
+    def _api_resume(self) -> dict:
+        """恢复引擎：paused 任务按原参数重排队（分片指纹一致 → 断点续跑）。"""
+        self._queue_paused = False
+        requeued = self._api_requeue_paused()
+        self._api_maybe_start()
+        self._api_sync_status()
+        return {"resumed": True, "requeued": requeued}
+
+    def _api_requeue_paused(self) -> list:
+        """所有 paused 任务按原参数建新任务重排队，旧任务标记为已接管。"""
+        requeued = []
+        by_settings: dict[tuple[int, str], list] = {}
+        for rec in self.registry.paused_records():
+            by_settings.setdefault((rec.crf, rec.container), []).append(rec)
+        for (crf, container), recs in by_settings.items():
+            self._api_seq += 1
+            g = _ApiGroup(self._api_seq, crf, container, [])
+            for rec in recs:
+                nid = self.registry.create(rec.path, g.id, crf, container)
+                g.entries.append([nid, Path(rec.path), None])
+                g.probing += 1
+                self.registry.finish(rec.id, "canceled",
+                                     f"已由任务 #{nid} 接管（分片续跑）")
+                requeued.append({"id": nid, "path": rec.path, "resumes": rec.id})
+                self._api_probe(g, nid, Path(rec.path))
+            self._api_groups.append(g)
+        return requeued
+
+    def _api_sync_status(self):
+        if self.api_server is None:
+            self.api_status.setText("未启用")
+            return
+        jobs = self.registry.snapshot()
+        n_q = sum(j["state"] == "queued" for j in jobs)
+        n_r = sum(j["state"] == "running" for j in jobs)
+        n_p = sum(j["state"] == "paused" for j in jobs)
+        self.api_status.setText(
+            f"http://127.0.0.1:{self.api_server.port} · 运行中"
+            f"（排队 {n_q} / 编码 {n_r} / 暂停 {n_p}）")
+
     def _sync_start_text(self):
         """有任一源片带分片 → 按钮变「继续存档」。"""
         cs = CodecSettings()
@@ -647,6 +1025,7 @@ class ArchivePage(QWidget):
         self.start_btn.setText("继续存档" if has_parts else "开始存档")
 
     def _pause(self):
+        self._queue_paused = True          # 手动暂停同样冻结 API 队列（点开始/恢复即续）
         if self.worker:
             self.worker.pause()
             self.pause_btn.setEnabled(False)
