@@ -132,6 +132,63 @@ def main() -> int:
     # 暂停路径按设计保留分片目录——测试收尾自己清，防仓库根遗留
     shutil.rmtree(parts_dir(SRC, CodecSettings()), ignore_errors=True)
 
+    # 6/7. 验证未过 / 放弃验证 → 成品保留（2026-12-06 用户定版：校验误报
+    #      不该销毁已编码成品）、分片清理（内容已合并进成品）。monkeypatch
+    #      archive_page 层：run_segmented 直回 ok（落占位成品）、verify_output
+    #      注入失败/取消结论。
+    import archive_page as ap
+    from archive_page import ArchiveWorker
+    from crispframe.verify import VerifyResult
+
+    worker_out = Path("dummy_src.cf.archive-crf30.mkv")
+    worker_pd = parts_dir(SRC, CodecSettings())
+    saved = (ap.run_segmented, ap.verify_output, ap.probe_stream_meta)
+    try:
+        ap.run_segmented = lambda *a, **k: (
+            worker_out.write_bytes(b"fake-product"), "ok")[1]
+        ap.probe_stream_meta = lambda p: {"pix_fmt": "yuv420p"}
+        worker_pd.mkdir(parents=True, exist_ok=True)
+        (worker_pd / "part0000.mkv").write_bytes(b"x")
+
+        def fail_verify(*a, **k):
+            r = VerifyResult()
+            r.fail("✗ 解码错误 11388 行")
+            return r
+
+        ap.verify_output = fail_verify
+        w = ArchiveWorker([(SRC, INFO)], 30, "matroska")
+        done: list[tuple[bool, str]] = []
+        w.fileDone.connect(lambda name, ok, msg: done.append((ok, msg)))
+        ok_one = w._process_one(SRC, INFO)
+        check("验证未过：返回失败", ok_one is False)
+        check("验证未过：成品保留", worker_out.exists())
+        check("验证未过：分片已清理（内容已合并）", not worker_pd.exists())
+        check("验证未过：消息注明成品保留",
+              done and "成品已保留" in done[0][1])
+        worker_out.unlink(missing_ok=True)
+
+        def cancel_verify(*a, **k):
+            r = VerifyResult()
+            r.canceled = True
+            r.fail("✗ 验证被用户取消")
+            return r
+
+        ap.verify_output = cancel_verify
+        worker_pd.mkdir(parents=True, exist_ok=True)
+        w2 = ArchiveWorker([(SRC, INFO)], 30, "matroska")
+        done2: list[tuple[bool, str]] = []
+        w2.fileDone.connect(lambda name, ok, msg: done2.append((ok, msg)))
+        w2._process_one(SRC, INFO)
+        check("放弃验证：成品保留", worker_out.exists())
+        check("放弃验证：分片已清理", not worker_pd.exists())
+        check("放弃验证：消息注明成品保留",
+              done2 and "成品已保留" in done2[0][1])
+        worker_out.unlink(missing_ok=True)
+    finally:
+        ap.run_segmented, ap.verify_output, ap.probe_stream_meta = saved
+        worker_out.unlink(missing_ok=True)
+        shutil.rmtree(worker_pd, ignore_errors=True)
+
     fake, real_run = calls["restore"]
     aj.run_passthrough = orig
     aj.subprocess.run = real_run

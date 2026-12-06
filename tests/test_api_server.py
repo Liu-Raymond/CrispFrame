@@ -158,7 +158,8 @@ def main() -> int:
               (dir_a / "movie.cf.archive-crf30.mkv").exists())
         check("S2 dirB 产物落盘",
               (dir_b / "movie.cf.archive-crf30.mkv").exists())
-        check("S2 失败无产物", not (td / "corrupt.cf.archive-crf30.mkv").exists())
+        check("S2 验证未过成品保留（2026-12-06 定版）",
+              (td / "corrupt.cf.archive-crf30.mkv").exists())
         check("S2 分片目录已清理", not parts_dir(movie_a, CodecSettings()).exists())
         st, obj = call("GET", f"/jobs/{j_a['id']}")
         check("S2 单任务详情", st == 200 and obj["path"] == str(movie_a))

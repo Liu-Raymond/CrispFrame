@@ -60,6 +60,11 @@ def _excepthook(t, v, tb):
     from crispframe.layout import ROOT
     (ROOT / "crash.log").write_text(
         "".join(traceback.format_exception(t, v, tb)), encoding="utf-8")
+    try:
+        from crispframe.logs import run_log
+        run_log().exception("未捕获异常：%s", v)
+    except Exception:  # noqa: BLE001   日志通道本身失败不再抛
+        pass
     sys.__stderr__ and sys.__stderr__.write(str(v))
 
 
@@ -169,6 +174,10 @@ class TrayMainWindow(QMainWindow):
 
 def main():
     sys.excepthook = _excepthook
+    from crispframe import __version__
+    from crispframe.logs import run_log, setup_logging
+    setup_logging()
+    run_log().info("CrispFrame v%s 启动", __version__)
     code = _dispatch_worker_modes()
     if code is not None:
         raise SystemExit(code)

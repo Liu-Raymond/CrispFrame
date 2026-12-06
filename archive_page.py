@@ -30,6 +30,7 @@ from crispframe.archive_job import parts_dir, run_segmented
 from crispframe.codec import (VIDEO_CONTAINERS, available_containers,
                               archive_pix_fmt, CodecSettings)
 from crispframe.ffutils import SUBPROC_FLAGS, VideoInfo, probe
+from crispframe.logs import run_log
 from crispframe.pipeline import PassthroughCanceled
 from crispframe.verify import human_size, probe_stream_meta, verify_output
 
@@ -154,7 +155,8 @@ class ArchiveWorker(QThread):
         ext = VIDEO_CONTAINERS[self.container]["ext"]
         out = src.with_name(f"{src.stem}.cf.archive-crf{self.crf}{ext}")
         if out.exists():
-            # 已验证的存档成品不做静默覆盖；失败产物在失败点即删，拦到的只剩真成品
+            # 存档成品不做静默覆盖（含验证未过的保留件——2026-12-06 起验证
+            # 未过不再删成品）；要重编需先手动移走/删除已有文件
             self.log.emit(f"[跳过] {src.name}: 输出已存在（不覆盖，请先处理已有文件）")
             self.fileDone.emit(src.name, False, "输出已存在")
             return False
@@ -212,11 +214,20 @@ class ArchiveWorker(QThread):
             shutil.rmtree(pd, ignore_errors=True)   # 验证通过才清分片
             self.fileDone.emit(src.name, True, out.name)
             return True
-        out.unlink(missing_ok=True)       # 未过验证 = 不可归档，删除待重跑
+        # 验证未过/被放弃：成品保留（2026-12-06 用户定版——校验误报不该让
+        # 几小时编码白费，配合 logs/ 事后排查）。分片内容已合并进成品，清掉
+        # 省空间；成品保持 .cf.archive 终名，重跑同源片会被"输出已存在"拦住，
+        # 复检用 --verify-only，人工处置后再归档
         shutil.rmtree(pd, ignore_errors=True)
-        self.log.emit("  未通过验证的成品已删除（源片保留），可重新开始存档")
-        self.fileDone.emit(src.name, False,
-                           "已放弃" if verdict == "cancel" else "验证未通过")
+        if verdict == "cancel":
+            self.log.emit(f"  已放弃验证：成品已保留在 {out.name}"
+                          f"（未验证，请勿直接当成品归档）")
+            self.fileDone.emit(src.name, False, "已放弃验证（成品已保留）")
+        else:
+            self.log.emit(f"  验证未通过：成品已保留在 {out.name}"
+                          f"（未归档，请勿直接当成品使用；可复查校验输出或"
+                          f"用 --verify-only 复检）")
+            self.fileDone.emit(src.name, False, "验证未通过（成品已保留）")
         return False
 
     def _verify(self, src: Path, out: Path) -> str:
@@ -477,7 +488,8 @@ class ArchivePage(QWidget):
         bar.addWidget(self.aff_live_btn)
         self.abandon_btn = QPushButton("放弃")
         self.abandon_btn.setVisible(False)
-        self.abandon_btn.setToolTip("终止并存档：删除分片与残件，从头再来")
+        self.abandon_btn.setToolTip("终止任务：编码中删除分片残件、从头再来；"
+                                    "验证中成品保留（未验证）")
         self.abandon_btn.clicked.connect(self._abandon)
         bar.addWidget(self.abandon_btn)
         self.pause_btn = QPushButton("暂停")
@@ -548,7 +560,7 @@ class ArchivePage(QWidget):
             return                     # 列表已被清空（换代）：丢弃在途回填
         if err:
             self._take_item(p)
-            self.log_box.append(f"[跳过] {err}")
+            self._gui_log(f"[跳过] {err}")
             return
         self._items.append((p, info))
         self._sync_start_text()
@@ -557,7 +569,7 @@ class ArchivePage(QWidget):
         cs.crf = self.crf_slider.value()
         cs.container = self._container_key()
         if parts_dir(p, cs).exists():
-            self.log_box.append(f"[续跑] {p.name}: 发现未完成的存档分片，"
+            self._gui_log(f"[续跑] {p.name}: 发现未完成的存档分片，"
                                 f"点「继续存档」将从断点继续（CRF/容器需与上次一致）")
         self._sync_buttons()
 
@@ -590,6 +602,7 @@ class ArchivePage(QWidget):
     def halt(self):
         """托盘退出软停（主窗口调用）：当前段结束后停止，分片保留可续跑；
         API 待跑分组一并取消（重开软件重新提交即可从分片续跑）。"""
+        run_log().info("托盘退出软停：清空 %d 个排队组", len(self._api_groups))
         self._api_stopping = True
         for g in self._api_groups:
             for e in g.entries:
@@ -638,7 +651,7 @@ class ArchivePage(QWidget):
         dlg = AffinityDialog(self, self._affinity_ids)
         if dlg.exec() and dlg.selected_ids:
             self._affinity_ids = dlg.selected_ids
-            self.log_box.append(f"相关性：CPU {', '.join(map(str, sorted(self._affinity_ids)))}"
+            self._gui_log(f"相关性：CPU {', '.join(map(str, sorted(self._affinity_ids)))}"
                                 f"（{'已即时生效' if self.worker else '下一段起生效'}）")
             if self.worker:
                 self.worker.set_affinity(self._affinity_ids)
@@ -652,6 +665,15 @@ class ArchivePage(QWidget):
             if self._api_current is not None else None
         if j is not None:
             self.registry.set_fps(j, fps)
+
+    def _gui_log(self, msg: str):
+        """GUI 日志框 + 会话文件双写（内存框关窗即失，文件保留 1 天）。"""
+        box = self.log_box
+        box.append(msg)
+        run_log().info(msg)
+
+    def _on_worker_log(self, msg: str):
+        self._gui_log(msg)
 
     def _on_task_progress(self, name: str, dn: int, t: int):
         if t:
@@ -679,7 +701,7 @@ class ArchivePage(QWidget):
                                     affinity_ids=self._affinity_ids)
         self.worker.taskProgress.connect(self._on_task_progress)
         self.worker.fpsTick.connect(self._on_fps)
-        self.worker.log.connect(self.log_box.append)
+        self.worker.log.connect(self._on_worker_log)
         self.worker.fileStarted.connect(self._on_file_started)
         self.worker.fileDone.connect(self._on_file_done)
         self.worker.allDone.connect(self._on_all_done)
@@ -706,6 +728,8 @@ class ArchivePage(QWidget):
                          "canceled" if "放弃" in msg else
                          "skipped" if ("输出已存在" in msg or "像素格式" in msg)
                          else "failed")
+                run_log().info("任务终态 %s：%s（%s）", state,
+                               self._api_current, msg)
                 self.registry.finish(j, state, msg)
             self._api_current = None
             self._api_sync_status()
@@ -718,7 +742,7 @@ class ArchivePage(QWidget):
             self._sync_start_text()
 
     def _on_all_done(self, ok: bool, msg: str):
-        self.log_box.append(f"— {msg} —")
+        self._gui_log(f"— {msg} —")
         self.worker = None
         self._sync_buttons()
         self.bar.setValue(0)
@@ -749,7 +773,7 @@ class ArchivePage(QWidget):
     # —— 自动关机 ——
     def _begin_shutdown_countdown(self, seconds: int = 60):
         self._shutdown_left = seconds
-        self.log_box.append(f"全部完成：{seconds} 秒后自动关机"
+        self._gui_log(f"全部完成：{seconds} 秒后自动关机"
                             f"（点「取消关机」可中止）")
         self.cancel_sd_btn.setVisible(True)
         self._sync_shutdown_btn()
@@ -765,7 +789,7 @@ class ArchivePage(QWidget):
         self._shutdown_left -= 1
         if self._shutdown_left <= 0:
             self._cancel_shutdown(silent=True)
-            self.log_box.append("正在关机…")
+            self._gui_log("正在关机…")
             subprocess.run(["shutdown", "/s", "/t", "0"],
                            capture_output=True, **SUBPROC_FLAGS)
             return
@@ -777,7 +801,7 @@ class ArchivePage(QWidget):
             self._sd_timer = None
         self.cancel_sd_btn.setVisible(False)
         if not silent:
-            self.log_box.append("已取消自动关机")
+            self._gui_log("已取消自动关机")
 
     # —— API 服务（HTTP 桥接 + 分组调度；服务本体在 crispframe.api_server） ——
     def _api_toggle(self, checked: bool):
@@ -796,6 +820,7 @@ class ArchivePage(QWidget):
             if self.api_server is not None:
                 self.api_server.stop()
                 self.api_server = None
+                run_log().info("API 服务停止")
             self.api_port.setEnabled(True)
             self.api_status.setText("未启用")
 
@@ -809,6 +834,7 @@ class ArchivePage(QWidget):
             resume_cb=self._blocking_cb(self._bridge.resumeRequested))
         srv.start()
         self.api_server = srv
+        run_log().info("API 服务启动：127.0.0.1:%d", srv.port)
         self._api_sync_status()
 
     def _blocking_cb(self, signal):
@@ -859,7 +885,7 @@ class ArchivePage(QWidget):
             elif sp in active or p in gui_paths:
                 reason = "已在本会话队列/列表中"
             elif p.with_name(f"{p.stem}.cf.archive-crf{crf}{ext}").exists():
-                reason = "输出已存在（此前已归档成功，不重复压缩）"
+                reason = "输出已存在（不覆盖；可能是已归档成品或验证未过保留件）"
             if reason:
                 skipped.append({"path": sp, "reason": reason})
                 continue
@@ -873,6 +899,7 @@ class ArchivePage(QWidget):
         if group.entries:
             self._api_groups.append(group)
             self._api_maybe_start()
+        self._gui_log(f"API 提交组 #{group.id}：入队 {len(jobs)} / 跳过 {len(skipped)}")
         self._api_sync_status()
         return {"group_id": group.id, "jobs": jobs, "skipped": skipped}
 
@@ -891,7 +918,7 @@ class ArchivePage(QWidget):
         if r is not None and r.state == "queued":
             if err:
                 self.registry.finish(jid, "failed", err)
-                self.log_box.append(f"[API 跳过] {p.name}: {err}")
+                self._gui_log(f"[API 跳过] {p.name}: {err}")
             else:
                 for e in group.entries:
                     if e[0] == jid:
@@ -920,7 +947,7 @@ class ArchivePage(QWidget):
             for jid, p, _info in live:
                 self._api_job_by_path[p] = jid
             self._api_active_group = g
-            self.log_box.append(f"— API 批次 #{g.id} 开始（{len(live)} 个文件，"
+            self._gui_log(f"— API 批次 #{g.id} 开始（{len(live)} 个文件，"
                                 f"crf{g.crf} → {VIDEO_CONTAINERS[g.container]['ext']}）—")
             self._api_begin_worker([(p, info) for _j, p, info in live],
                                    g.crf, g.container)
@@ -961,6 +988,7 @@ class ArchivePage(QWidget):
                     and self.worker is not None):
                 self.worker.cancel_file(Path(rec.path))
         self.registry.finish(jid, "canceled", "已取消")
+        self._gui_log(f"API 取消任务 #{jid}：{Path(rec.path).name}")
         self._api_sync_status()
         return {"id": jid, "state": "canceled"}
 
@@ -980,6 +1008,7 @@ class ArchivePage(QWidget):
         """恢复引擎：paused 任务按原参数重排队（分片指纹一致 → 断点续跑）。"""
         self._queue_paused = False
         requeued = self._api_requeue_paused()
+        self._gui_log(f"API 恢复：重排 {len(requeued)} 个 paused 任务")
         self._api_maybe_start()
         self._api_sync_status()
         return {"resumed": True, "requeued": requeued}
@@ -1029,13 +1058,13 @@ class ArchivePage(QWidget):
         if self.worker:
             self.worker.pause()
             self.pause_btn.setEnabled(False)
-            self.log_box.append("暂停中：当前段已终止作废（已完成段保留）…")
+            self._gui_log("暂停中：当前段已终止作废（已完成段保留）…")
 
     def _abandon(self):
         if self.worker:
             self.worker.cancel()
             self.abandon_btn.setEnabled(False)
-            self.log_box.append("放弃中：当前段将被终止，分片与残件一并删除…")
+            self._gui_log("放弃中：编码阶段删除分片与残件，验证阶段成品保留（未验证）…")
         else:
             cs = CodecSettings()
             cs.crf = self.crf_slider.value()
@@ -1046,5 +1075,5 @@ class ArchivePage(QWidget):
                     for f in d.iterdir():
                         f.unlink(missing_ok=True)
                     d.rmdir()
-                    self.log_box.append(f"已清除 {p.name} 的未完成分片")
+                    self._gui_log(f"已清除 {p.name} 的未完成分片")
             self._sync_start_text()

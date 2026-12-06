@@ -81,6 +81,9 @@ def main(argv=None) -> int:
             stream.reconfigure(errors="replace")
         except (AttributeError, OSError):
             pass
+    from .logs import run_log, setup_logging
+    setup_logging()                 # GUI --cli 透传时已配置：复用同一会话文件
+    run_log().info("CLI 启动：%s", " ".join(argv) if argv else " ".join(sys.argv[1:]))
     _cont_list = "、".join(sorted(available_containers("svtav1")))
     ap = argparse.ArgumentParser(
         prog="crispframe",
@@ -211,6 +214,7 @@ def main(argv=None) -> int:
             on_process=(lambda proc: affinity.apply(proc, affinity_ids))
             if affinity_ids else None)
     except KeyboardInterrupt:
+        run_log().info("Ctrl-C 暂停（分片保留）：%s", args.input)
         print("\n已暂停（分片保留）。继续存档：重新运行同一命令即可从断点续跑；"
               "放弃：加 --restart")
         return 130
@@ -218,18 +222,22 @@ def main(argv=None) -> int:
         print("\n已取消")
         return 130
     except Exception as e:
+        run_log().info("存档失败：%s（%s）", args.input, str(e)[:300])
         print(f"\n[错误] 存档失败（分片与残件已删除，源片保留）: {str(e)[:500]}",
               file=sys.stderr)
         return 1
     finally:
         print()
     if result == "pause":
+        run_log().info("已暂停（分片保留）：%s", args.input)
         print("已暂停（分片保留）。继续存档：重新运行同一命令即可从断点续跑")
         return 130
     if result != "ok":
         return 1
     wall = time.perf_counter() - t0
     if out_path.exists():
+        run_log().info("编码完成 %s：%ds / %s", out_path.name, int(wall),
+                       human_size(out_path.stat().st_size))
         print(f"编码完成: {wall:.0f}s / {human_size(out_path.stat().st_size)}")
 
     if not args.no_verify:
@@ -241,15 +249,26 @@ def main(argv=None) -> int:
             print("  " + f)
         if vr.ok:
             shutil.rmtree(parts_dir(args.input, cs), ignore_errors=True)
+            run_log().info("验证通过，可归档：%s", out_path)
             print("结论: ✓ 验证全部通过，可归档")
             if args.shutdown:
+                run_log().info("60 秒后自动关机（--shutdown）")
                 print("60 秒后自动关机（取消：shutdown /a）")
                 subprocess.run(["shutdown", "/s", "/t", "60"], capture_output=True)
             return 0
-        # 未过验证 = 不可归档：删除成品与分片（分片重编也无法消除坏段）
-        out_path.unlink(missing_ok=True)
+        # 未过验证：成品保留（2026-12-06 定版——校验误报不应销毁已编码成品），
+        # 分片内容已合并进成品故清理；人工复检（--verify-only）后再处置。
+        # 注意保留件占终名：重跑同一命令会被"输出已存在"拦下（--force 重编）
         shutil.rmtree(parts_dir(args.input, cs), ignore_errors=True)
-        print("\n验证未通过，产物已删除（源片保留），不要删除源片！")
+        if vr.canceled:
+            run_log().info("放弃验证，成品已保留：%s", out_path)
+            print("\n已放弃验证：成品已保留（源片保留）——未验证，请勿直接当作"
+                  "可用归档使用；可用 --verify-only 复检后再处置")
+        else:
+            run_log().info("验证未通过，成品已保留：%s", out_path)
+            print("\n验证未通过：成品已保留（源片保留）——请勿直接当作可用归档使用；"
+                  "可复查上方校验输出，或用 --verify-only 复检后再处置。"
+                  "重跑存档需先移除该成品或加 --force")
         return 1
     shutil.rmtree(parts_dir(args.input, cs), ignore_errors=True)
     return 0
