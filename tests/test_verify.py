@@ -123,6 +123,53 @@ def main() -> int:
                       and not fps_match("24000/1001", "30000/1001")
                       and fps_match("0/0", "0/0")))
 
+        # 9. VFR 后半段加速：默认 null 输出的 1/fps 时基把相邻帧舍入成
+        #    相同 DTS，健康视频也报 non monotonically increasing dts。
+        #    生成时显式用毫秒时基，保证样本的原始时间戳严格递增。
+        vfr = d / "vfr.mkv"
+        subprocess.run(
+            [ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=64x64:rate=25:duration=12", "-vf",
+             "settb=1/1000,setpts='if(lt(N,200),N*40,8000+(N-200)*20)'",
+             "-fps_mode", "passthrough", "-enc_time_base:v", "1:1000",
+             "-c:v", "libx264", "-preset", "ultrafast", str(vfr)],
+            check=True)
+        legacy = subprocess.run(
+            [ffmpeg(), "-v", "error", "-i", str(vfr), "-f", "null", "-"],
+            capture_output=True, text=True, check=True)
+        cases.append(("VFR 样本复现旧校验 DTS 误报",
+                      "non monotonically increasing dts" in legacy.stderr))
+        progress = []
+        r = verify_output(vfr, vfr,
+                          progress_callback=lambda done, total: progress.append(done))
+        cases.append(("VFR 全量解码不误报且进度正常",
+                      r.ok and not r.decode_errors and bool(progress)
+                      and max(progress) >= r.duration - 0.1))
+
+        # 10. 去帧型 VFR（动漫常见）：相邻帧 DTS 完全相等（重复帧=hold 语义）。
+        #     旧校验（passthrough）下 null muxer 直接拒收——2026-12-06 用户
+        #     动漫片验证恒败的根因；vfr 模式全帧解码、输出层去重，不误报。
+        dup = d / "dup.mkv"
+        subprocess.run(
+            [ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=64x64:rate=25:duration=8", "-vf",
+             "settb=1/1000,setpts='floor(N/2)*40'", "-fps_mode", "passthrough",
+             "-enc_time_base:v", "1:1000", "-c:v", "libx264",
+             "-preset", "ultrafast", str(dup)],
+            check=True)
+        legacy = subprocess.run(
+            [ffmpeg(), "-v", "error", "-i", str(dup), "-fps_mode", "passthrough",
+             "-enc_time_base:v", "demux", "-f", "null", "-"],
+            capture_output=True, text=True)
+        cases.append(("重复 DTS 样本复现旧校验误报",
+                      "non monotonically increasing dts" in legacy.stderr))
+        progress = []
+        r = verify_output(dup, dup,
+                          progress_callback=lambda done, total: progress.append(done))
+        cases.append(("重复 DTS 全量解码不误报且进度正常",
+                      r.ok and not r.decode_errors and bool(progress)
+                      and max(progress) >= r.duration - 0.1))
+
     failed = [name for name, ok in cases if not ok]
     for name, ok in cases:
         print(f"  {'✓' if ok else '✗'} {name}")

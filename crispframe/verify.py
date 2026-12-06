@@ -127,7 +127,16 @@ def _decode_check(out: Path, total_s: float, progress_callback, cancel_check,
     """全量解码查错。stdout 是 -progress 键值流，stderr 是解码错误行。"""
     cmd = [ffmpeg(), "-nostdin", "-hide_banner", "-nostats",
            "-progress", "pipe:1", "-v", "error",
-           "-i", str(out), "-f", "null", "-"]
+           "-i", str(out),
+           # null 输出仍经过编码/封装，校验自身不能制造错误。两类已知伪错：
+           # - 默认 1/fps 时基把 VFR 相邻帧舍入到同一 DTS；
+           # - 去帧型 VFR（动漫常见）产物本来就有相邻帧 DTS 完全相等
+           #   （重复帧=hold 语义，matroska 容器容忍，null muxer 不容忍）。
+           # vfr 模式：全帧照常解码（查错能力不变，损坏文件仍报 error 行），
+           # 仅输出同步层丢弃重复时间戳帧，null muxer 不再误报；真实解码
+           # 错误与非零退出仍照常判失败。2026-12-06 用户动漫片实证。
+           "-fps_mode", "vfr", "-enc_time_base:v", "demux",
+           "-f", "null", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, errors="replace", **SUBPROC_FLAGS)
     assert proc.stdout is not None and proc.stderr is not None
