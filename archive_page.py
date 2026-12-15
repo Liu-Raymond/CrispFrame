@@ -472,6 +472,9 @@ class ArchivePage(Canvas):
         self._plans: dict[str, tuple[Path | None, str | None]] = {}
         self._plans_error: str | None = None
         self._manual_outputs: list[str] = []   # 本批手动任务占用的成品路径（冲突预检）
+        # 已报 allDone、但线程尚未真正结束的手动批次 Worker：最后一个引用要等 finished
+        # 才能放手（见 _on_worker_finished）
+        self._retiring: list[ArchiveWorker] = []
         # 文本框输入防抖：停顿 300ms 再做全列表演算
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -1317,6 +1320,7 @@ class ArchivePage(Canvas):
         self.worker.log.connect(self._on_worker_log)
         self.worker.fileDone.connect(self._on_file_done)
         self.worker.allDone.connect(self._on_all_done)
+        self.worker.finished.connect(self._on_worker_finished)
         self.worker.taskProgress.connect(self.taskProgress)   # 上浮（托盘 tooltip）
         self._sync_buttons()
         self.status.setFullText("正在准备归档…")
@@ -1348,6 +1352,8 @@ class ArchivePage(Canvas):
             self._sync_start_text()
 
     def _on_all_done(self, ok: bool, msg: str):
+        if self.worker is not None:
+            self._retiring.append(self.worker)   # 等 finished 再放手（_on_worker_finished）
         self.worker = None
         self._manual_outputs = []
         # 本批结束：没跑完的行回到实时演算（编码期间冻结显示的是开始时的计划）
@@ -1355,6 +1361,17 @@ class ArchivePage(Canvas):
             self.file_list.item(r).setData(_PLANNED_ROLE, None)
         self._sync_output_preview()
         self._finish_workers(ok, msg)
+
+    def _on_worker_finished(self):
+        """手动批次的线程真正结束了，才放开它的最后一个引用。
+
+        allDone 是 run() 的最后一句发出的，主线程处理它时往往早于线程退出。此时若把
+        引用放光，run() 返回后在还没完全退出时析构自己——这是 Qt 的致命错误
+        （"QThread: Destroyed while thread is still running"，进程当场退出），
+        时序相关所以偶发。finished 到达时线程已在收尾，这时析构才是安全的。"""
+        w = self.sender()
+        if w in self._retiring:
+            self._retiring.remove(w)
 
     def _finish_workers(self, ok: bool, msg: str):
         self._gui_log(f"— {msg} —")
