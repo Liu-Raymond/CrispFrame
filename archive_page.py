@@ -64,7 +64,7 @@ class ProbeWorker(QThread):
     def run(self):
         for p in self.paths:
             try:
-                self.probed.emit(str(p), probe(p), "")
+                self.probed.emit(str(p), probe(p, timeout=30), "")
             except Exception as e:  # noqa: BLE001
                 self.probed.emit(str(p), None, f"{p.name}: {e}")
 
@@ -458,6 +458,8 @@ class ArchivePage(Canvas):
 
     taskProgress = Signal(str, int, int)   # 上浮给主窗口（托盘 tooltip）
     allDone = Signal(bool, str)            # 上浮给主窗口（气泡通知/托盘退出排空）
+
+    threadsDrained = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -942,10 +944,21 @@ class ArchivePage(Canvas):
             w = ProbeWorker([p])
             self._probe_workers.append(w)
             w.probed.connect(lambda ps, info, err, g=gen: self._on_probed(ps, info, err, g))
-            w.finished.connect(
-                lambda w=w: self._probe_workers.remove(w) if w in self._probe_workers else None)
+            w.finished.connect(self._on_probe_finished)
             w.start()
         self._sync_output_preview()
+
+    def _on_probe_finished(self):
+        # 在页面所属线程释放。不要用默认参数捕获发信者，否则信号会间接持有自己。
+        worker = self.sender()
+        worker.wait()
+        self._probe_workers.remove(worker)
+        worker.deleteLater()
+        if not self.is_draining():
+            self.threadsDrained.emit()
+
+    def is_draining(self) -> bool:
+        return bool(self._retiring or self._probe_workers)
 
     def _on_probed(self, path_str: str, info, err: str, gen: int = -1):
         p = Path(path_str)
@@ -1008,6 +1021,11 @@ class ArchivePage(Canvas):
     def is_busy(self) -> bool:
         """主窗口托盘保活判断：任务运行中或 API 队列有待跑组 = True。"""
         return self.worker is not None or bool(self._api_workers) or bool(self._api_groups)
+
+    def prepare_exit(self):
+        self._api_stopping = True
+        self.setEnabled(False)
+        self._cancel_shutdown(silent=True)
 
     def halt(self):
         """托盘退出软停（主窗口调用）：当前段结束后停止，分片保留可续跑；
@@ -1263,7 +1281,7 @@ class ArchivePage(Canvas):
             self.bar.setValue(dn)
 
     def _start(self):
-        if self._workers() or not self._items:
+        if self._api_stopping or self._workers() or not self._items:
             return
         spec = self._checked_spec()
         if spec is None:
@@ -1371,7 +1389,11 @@ class ArchivePage(Canvas):
         时序相关所以偶发。finished 到达时线程已在收尾，这时析构才是安全的。"""
         w = self.sender()
         if w in self._retiring:
+            w.wait()
             self._retiring.remove(w)
+            w.deleteLater()
+            if not self.is_draining():
+                self.threadsDrained.emit()
 
     def _finish_workers(self, ok: bool, msg: str):
         self._gui_log(f"— {msg} —")
@@ -1395,7 +1417,7 @@ class ArchivePage(Canvas):
         self.allDone.emit(ok, msg)          # 上浮（气泡通知/托盘退出排空）
         # 整个队列排空（无待跑组且未拉起下一组）才算"全部完成"，才允许关机倒计时
         if not self.is_busy() and not self.registry.paused_records():
-            if ok and not self._api_had_failure and self.shutdown_cb.isChecked():
+            if ok and not self._api_stopping and not self._api_had_failure and self.shutdown_cb.isChecked():
                 self._begin_shutdown_countdown()
             self._api_had_failure = False
         self._api_sync_status()
@@ -1567,8 +1589,7 @@ class ArchivePage(Canvas):
         self._probe_workers.append(w)
         w.probed.connect(lambda ps, info, err, g=group, j=jid:
                          self._on_api_probed(g, j, Path(ps), info, err))
-        w.finished.connect(
-            lambda w=w: self._probe_workers.remove(w) if w in self._probe_workers else None)
+        w.finished.connect(self._on_probe_finished)
         w.start()
 
     def _on_api_probed(self, group: _ApiGroup, jid: int, p: Path, info, err: str):
@@ -1639,6 +1660,7 @@ class ArchivePage(Canvas):
 
     def _api_worker_finished(self):
         worker = self.sender()
+        worker.wait()
         jid, _, _ = self._api_workers.pop(worker)
         slot = self._api_progress_slots.pop(worker)
         label, lane_bar = self._api_progress_items[slot]
@@ -1702,6 +1724,8 @@ class ArchivePage(Canvas):
 
     def _api_resume(self) -> dict:
         """恢复引擎：paused 任务按原参数重排队（分片指纹一致 → 断点续跑）。"""
+        if self._api_stopping:
+            raise ApiError(409, "应用正在退出，不再恢复任务")
         self._queue_paused = False
         requeued = self._api_requeue_paused()
         self._gui_log(f"API 恢复：重排 {len(requeued)} 个 paused 任务")

@@ -75,7 +75,7 @@ class VideoInfo:
         return f"{self.fps:.6f}"
 
 
-def probe(path: str | Path) -> VideoInfo:
+def probe(path: str | Path, *, timeout: float | None = None) -> VideoInfo:
     path = Path(path)
     if not path.exists():
         raise ValueError(f"文件不存在或已被移动/删除：{path}")
@@ -90,7 +90,7 @@ def probe(path: str | Path) -> VideoInfo:
                  "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames",
                  "-show_entries", "format=duration",
                  "-of", "json", str(path)],
-                capture_output=True, text=True, check=True, **SUBPROC_FLAGS,
+                capture_output=True, text=True, check=True, timeout=timeout, **SUBPROC_FLAGS,
             ).stdout
             data = json.loads(out)
             streams = data.get("streams") or []

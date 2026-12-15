@@ -2,7 +2,7 @@
 
 让其他程序批量驱动 CrispFrame 做自动化视频压缩（SVT-AV1 存档 + 三项验证）。
 
-- **版本**：随软件版本（`GET /health` 的 `version` 字段，当前 2.1.0）
+- **版本**：随软件版本（`GET /health` 的 `version` 字段，当前 2.1.1）
 - **Base URL**：`http://127.0.0.1:8366`（端口在 GUI 可调，1024–65535）
 - **传输**：HTTP/1.1，请求与响应体均为 UTF-8 JSON；支持 keep-alive
 - **安全模型**：仅监听 `127.0.0.1`，局域网不可访问，无需鉴权。同机的任何本地
@@ -86,7 +86,7 @@ queued ──▶ running ──▶ done      （编码+验证全部通过，产�
 服务自述。
 
 ```json
-{ "service": "crispframe-api", "version": "2.1.0", "endpoints": ["..."] }
+{ "service": "crispframe-api", "version": "2.1.1", "endpoints": ["..."] }
 ```
 
 ### GET /health
@@ -94,7 +94,7 @@ queued ──▶ running ──▶ done      （编码+验证全部通过，产�
 健康与队列概况。
 
 ```json
-{ "ok": true, "service": "crispframe-api", "version": "2.1.0",
+{ "ok": true, "service": "crispframe-api", "version": "2.1.1",
   "parallel": 2, "busy": true, "queued": 2, "running": 2, "paused": 0 }
 ```
 

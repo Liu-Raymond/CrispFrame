@@ -61,6 +61,7 @@ class TrayMainWindow(QMainWindow):
         # 页面状态上浮：进度 → 托盘 tooltip；结束 → 气泡通知 + 待退出则退出
         page.taskProgress.connect(self._on_progress)
         page.allDone.connect(self._on_page_done)
+        page.threadsDrained.connect(self._quit_if_ready)
 
     # —— 托盘 ——
     def _setup_tray(self):
@@ -102,11 +103,17 @@ class TrayMainWindow(QMainWindow):
             self._tray.showMessage(
                 "CrispFrame", msg or ("存档完成" if ok else "存档结束"),
                 QSystemTrayIcon.Information, 5000)
-        if self._quit_pending:
+        self._quit_if_ready()
+
+    def _quit_if_ready(self):
+        # allDone 只说明业务完成，等手动线程和正在探测的线程都退出。
+        if self._quit_pending and not self.page.is_busy() and not self.page.is_draining():
             QApplication.quit()
 
     # —— 关窗/退出 ——
     def _tray_quit(self):
+        if self._quit_pending:
+            return
         if self.page.is_busy():
             r = QMessageBox.question(
                 self, "退出 CrispFrame",
@@ -114,17 +121,23 @@ class TrayMainWindow(QMainWindow):
                 "（已完成分段保留，重新打开可续跑）。\n\n确定退出？")
             if r != QMessageBox.StandardButton.Yes:
                 return
-            self._quit_pending = True
-            self.page.halt()           # 段级软停；页面 allDone 后 quit()
-            self._act_quit.setText("等待当前分段结束…")
-            self._act_quit.setEnabled(False)
-            return
         self._quit_pending = True
-        QApplication.quit()
+        self.page.prepare_exit()
+        if self._tray is not None:
+            self._act_quit.setText("正在结束任务…")
+            self._act_quit.setEnabled(False)
+        if self.page.is_busy():
+            self.page.halt()
+        else:
+            self._quit_if_ready()
 
     def closeEvent(self, ev):
-        if self._quit_pending or not self.page.is_busy():
+        if not self.page.is_busy() and not self.page.is_draining():
             ev.accept()
+            return
+        if self._quit_pending or not self.page.is_busy():
+            ev.ignore()
+            self._tray_quit()
             return
         # 任务运行中：隐藏保活（有托盘 → 托盘图标；无托盘 → 最小化留任务栏）
         ev.ignore()
