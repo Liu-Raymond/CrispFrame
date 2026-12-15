@@ -9,6 +9,11 @@
 - **暂停/断点续跑**：长片按 10 分钟切段逐段直编——「暂停」随时可关软件，
   重新加入源片自动从断点继续；全部段完成后流拷贝合并并从源片回挂章节/元数据
 - **全流保留**：多音轨、字幕、章节、全局元数据原样跟随源片（`-map 0` 语义）
+- **输出目录 / 文件名可自定义**：GUI 填「输出目录」+「文件名称」模板（`{name}` 源文件名 /
+  `{crf}` 画质 / `{parent}` 源片所在文件夹名，扩展名由容器自动追加），列表逐行实时预览成品
+  路径；CLI `--output-dir` / `--name`，API `output_dir` / `name`。留空 = 源片所在目录 +
+  `源名.cf.archive-crfN`（与从前一致）。三个入口过同一套安全闸：**成品绝不覆盖源片**、
+  不覆盖已有成品、同批/在队任务撞同一路径时明确拒绝并点名先占者（不静默改名）
 - **忠实副本**：位深（8/10bit）、色彩空间、时基（含 VFR）跟随源片；输出元数据与源严格一致
 - **容器全量化**：20 种输出容器，按编码器实测兼容矩阵动态过滤（muxer 层硬拒的不会出现在下拉里）
 - **编码后自动三项验证**：体积报告 / 元数据严格比对（分辨率·像素格式逐项 + 帧率数值比对
@@ -29,7 +34,8 @@
 
 ## 快速开始
 
-GUI：双击 `CrispFrame.exe`，拖入视频，选 CRF 与容器，点「开始存档」。
+GUI：双击 `CrispFrame.exe`，拖入视频，选 CRF 与容器，点「开始存档」。要把成品放到别处，
+填「输出目录」（不存在会自动创建）或改「文件名称」模板，列表里逐行可见成品将落在哪。
 
 CLI：
 
@@ -37,10 +43,17 @@ CLI：
 python -m crispframe input.mkv                       # 存档（crf30/preset4 → MKV，自动验证）
 python -m crispframe input.mkv --crf 27 --container mp4
 python -m crispframe input.mkv --preset 5            # 更快的速度档
+python -m crispframe input.mkv --output-dir E:\档案             # 换输出目录，文件名照默认
+python -m crispframe input.mkv --output-dir E:\档案 --name "{parent} - {name}"   # 文件名模板
+python -m crispframe input.mkv -o E:\档案\成片.mkv               # 完整路径（扩展名须与容器一致）
 python -m crispframe 源.mkv --verify-only 成品.mkv    # 只验证已有成品（含与源逐项比对）
 ```
 
-产物命名：`{源名}.cf.archive-crf{N}.{容器}`，输出到源片所在目录；同名产物不覆盖（`--force` 覆盖）。
+产物命名：默认 `{源名}.cf.archive-crf{N}.{容器}`，落在源片所在目录。`--output-dir` 换目录
+（自动创建），`--name` 改文件名模板——占位符 `{name}` 源文件名 / `{crf}` 画质 / `{parent}`
+源片所在文件夹名，字面大括号写 `{{ }}`，扩展名恒由容器追加（模板里不写）。同名产物不覆盖
+（`--force` 覆盖）；成品路径与源片相同时直接拒绝，`--force` 也不例外——归档永远不会覆盖
+源片。分片始终落在源片目录，与成品写到哪里无关：换了输出目录/文件名，之前暂停的分片照样续跑。
 
 ## 关键参数
 
@@ -48,7 +61,9 @@ python -m crispframe 源.mkv --verify-only 成品.mkv    # 只验证已有成品
 |---|---|---|
 | `--crf` | 30 | 25-27 稳 / 30 甜点 / 32 省 |
 | `--preset` | 4 | SVT 速度档 1-13，越小越慢越省 |
-| `--container` | mkv | mkv / mp4 / mov / webm / avi / ts …（按本机 ffmpeg 实测过滤） |
+| `--container` | mkv | mkv / mp4 / mov / webm / avi / ts …（按本机 ffmpeg 实测过滤；也接受 `.mp4` 这类扩展名写法） |
+| `--output-dir` / `--name` | 源片目录 / `{name}.cf.archive-crf{crf}` | 输出目录（自动创建）/ 文件名模板（见上） |
+| `-o` | — | 成品完整路径；指向目录 = 用默认文件名，未给 `--container` 时按扩展名选容器 |
 | `--no-verify` | 关 | 跳过编码后验证（不推荐） |
 | `--force` | 关 | 覆盖已存在的同名产物 |
 | `--affinity` | auto | auto / all / p（仅大核）/ e（仅小核）/ 逻辑核编号列表 |
@@ -68,14 +83,15 @@ GUI 存档页勾选「API 服务」即在本机起 REST 服务（默认端口 83
 | 端点 | 说明 |
 |---|---|
 | `GET /health` | 服务/版本/队列状态 |
-| `POST /jobs` | `{"files": [...], "crf"?: 30, "container"?: "matroska"}` → 202 |
-| `GET /jobs` · `GET /jobs/{id}` | 任务列表 / 详情（state、进度秒、fps、终态原因） |
+| `POST /jobs` | `{"files": [...], "crf"?: 30, "container"?: "matroska", "output_dir"?: "E:/档案", "name"?: "{parent} - {name}"}` → 202 |
+| `GET /jobs` · `GET /jobs/{id}` | 任务列表 / 详情（state、进度秒、fps、成品路径 `output`、终态原因） |
 | `POST /jobs/{id}/cancel` | 取消（排队移除；编码中只终止该文件，批内其余继续） |
 | `POST /queue/pause` · `POST /queue/resume` | 暂停引擎（分片保留）/ 恢复（paused 任务自动重排队续跑） |
 
 任务状态：`queued → running → done / failed / skipped / canceled / paused`。
-语义与手动存档一致：输出落源片目录 `*.cf.archive-crfN.ext`、编码后自动三项
-验证、未过验证**成品保留**（复检用 `--verify-only`；重提交同源片会因成品
+语义与手动存档一致：输出默认落源片目录 `*.cf.archive-crfN.ext`，可用 `output_dir`（绝对路径，
+自动创建）/ `name`（文件名模板）自定义，任务记录的 `output` 字段就是成品的绝对路径；编码后
+自动三项验证、未过验证**成品保留**（复检用 `--verify-only`；重提交同源片会因成品
 已存在被 skipped）；**重提交未完成的源片 = 分片断点续跑**。
 
 curl 示例：
@@ -121,12 +137,12 @@ for j in api("GET", "/jobs")[1]["jobs"]:
 ## 目录结构
 
 ```
-crispframe/        包（cli / codec / pipeline / verify / ffutils / api_server）
+crispframe/        包（cli / codec / pipeline / verify / ffutils / api_server / output）
 archive_page.py    存档 GUI 页（含 API 服务开关与任务调度）
 gui.py             应用壳
 make_dist.py       便携包构建
 launcher/          Windows 启动器
-tests/             测试（verify / api / 分段 / 自愈重试 / 托盘保活 / 关机）
+tests/             测试（verify / api / 分段 / 自愈重试 / 托盘保活 / 关机 / 输出目标 / CLI / GUI 输出）
 ```
 
 ## 已知限制

@@ -2,14 +2,17 @@
 
 与旧增强界面完全分离：画质只有 CRF 一个旋钮，编码固定 SVT-AV1 preset4
 （定版存档基线），容器可选（VIDEO_CONTAINERS 全清单），位深自动跟随源片，
-输出到源文件所在目录。分段编排（断点续跑/暂停/合并）在 crispframe.archive_job；
-逐核相关性调度在 crispframe.affinity（任务管理器式对话框，编码中即时生效）。
+输出默认到源文件所在目录，目录与文件名可自定义（解析/校验统一在
+crispframe.output，GUI / API / CLI 三入口同一套规则）。分段编排（断点续跑/暂停/
+合并）在 crispframe.archive_job；逐核相关性调度在 crispframe.affinity
+（任务管理器式对话框，编码中即时生效）。
 
 引擎复用 crispframe.pipeline.run_passthrough（单进程直编，色彩/时基元数据
 passthrough）与 crispframe.verify（体积/元数据/全量解码查错）。
 """
 from __future__ import annotations
 
+import os
 import queue
 import shutil
 import subprocess
@@ -18,11 +21,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog,
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QListWidget, QPushButton, QProgressBar, QSlider,
-                               QSpinBox, QTextEdit, QVBoxLayout, QWidget)
+                               QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+                               QProgressBar, QSlider, QSizePolicy, QSpinBox, QTextEdit,
+                               QVBoxLayout, QWidget)
 
+from PySide6.QtCore import QRectF, QSize
+from PySide6.QtGui import QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import QApplication, QFrame, QMenu, QScrollArea
+from crispframe.glass import Canvas, DropButton, Glass, QueueDelegate, ArchiveCombo, Switch, film, icon, stylesheet
 from crispframe import affinity
 from crispframe.api_server import (CALL_TIMEOUT, ApiError, ApiServer,
                                    JobRegistry, TERMINAL_STATES)
@@ -31,10 +40,17 @@ from crispframe.codec import (VIDEO_CONTAINERS, available_containers,
                               archive_pix_fmt, CodecSettings)
 from crispframe.ffutils import SUBPROC_FLAGS, VideoInfo, probe
 from crispframe.logs import run_log
+from crispframe.output import (DEFAULT_NAME, NAME_PRESETS, DirListings, OutputError,
+                               OutputSpec, TargetClaims, check_output_dir,
+                               ensure_output_dir, is_custom, normalize_dir, path_key,
+                               plan_output, resolve_output, same_file, validate_spec)
 from crispframe.pipeline import PassthroughCanceled
 from crispframe.verify import human_size, probe_stream_meta, verify_output
 
 _CRF_NOTES = {25: "稳", 27: "稳", 30: "甜点", 32: "省"}
+_PLANNED_ROLE = Qt.UserRole + 1     # 列表项：本批开始时定下的成品路径（编码中冻结显示）
+_WARN_COLOR = "#e0a75a"
+_PREVIEW_COLOR = "#9aa0a8"
 
 
 class ProbeWorker(QThread):
@@ -58,12 +74,15 @@ class ArchiveWorker(QThread):
     fpsTick = Signal(float)                # 整片实时帧率（2s 节流）
     log = Signal(str)
     fileStarted = Signal(str)              # 全路径（API 任务簿按全路径记账）
-    fileDone = Signal(str, bool, str)      # 文件名, 成功, 消息
+    fileDone = Signal(str, bool, str)      # 源片全路径, 成功, 消息（全路径 = 列表键控）
     allDone = Signal(bool, str)
 
-    def __init__(self, items: list[tuple[Path, VideoInfo]], crf: int,
+    def __init__(self, items: list[tuple], crf: int,
                  container: str = "matroska", affinity_ids: list[int] | None = None):
         super().__init__()
+        # items：(源片, VideoInfo) 或 (源片, VideoInfo, 成品路径[, 预检跳过原因])——
+        # 成品路径是开始/提交时按输出设置解析好的目标（crispframe.output），缺省 =
+        # 默认规则（源片目录）；带跳过原因的条目不编码，只照常报未完成
         self.items = items
         self.crf = crf
         self.container = container
@@ -112,18 +131,27 @@ class ArchiveWorker(QThread):
 
     def run(self):
         ok_all = True
-        for src, info in self.items:
+        for item in self.items:
+            src, info = item[0], item[1]
+            out = item[2] if len(item) > 2 else None       # 预解析的成品路径（可缺省）
+            skip = item[3] if len(item) > 3 else None      # 开始前预检已判跳过的原因
+            if skip:
+                # 原因已在开始前的预检里入日志；这里照常报"未完成"——批次是否
+                # "全部完成"（进而「完成后关机」）必须把没存成的文件算进去
+                self.fileDone.emit(str(src), False, skip)
+                ok_all = False
+                continue
             if self._cancel:
-                self.fileDone.emit(src.name, False, "已放弃")
+                self.fileDone.emit(str(src), False, "已放弃")
                 ok_all = False
                 continue
             self.fileStarted.emit(str(src))
             try:
-                if not self._process_one(src, info):
+                if not self._process_one(src, info, out):
                     ok_all = False
             except Exception as e:  # noqa: BLE001
                 self.log.emit(f"[错误] {src.name}: {e}")
-                self.fileDone.emit(src.name, False, str(e))
+                self.fileDone.emit(str(src), False, str(e))
                 ok_all = False
             if self._halt:              # 托盘退出软停：跳过剩余文件
                 break
@@ -147,19 +175,39 @@ class ArchiveWorker(QThread):
         if self.affinity_ids:
             affinity.apply(proc, self.affinity_ids)
 
-    def _process_one(self, src: Path, info: VideoInfo) -> bool:
-        """单文件：预检 → 分段直编（断点续跑）→ 三项验证。失败/放弃清分片。"""
+    def _process_one(self, src: Path, info: VideoInfo, out: Path | None = None) -> bool:
+        """单文件：输出目标预检 → 像素格式预检 → 分段直编（断点续跑）→ 三项验证。
+
+        out = 开始/提交时解析好的成品路径（输出目录 + 文件名模板，见
+        crispframe.output）；None = 默认规则（源片目录 *.cf.archive-crfN）。
+        失败/放弃清分片。"""
         cs = CodecSettings()              # 定版基线：svtav1 / preset4 / matroska / 10bit
         cs.crf = self.crf
         cs.container = self.container
         ext = VIDEO_CONTAINERS[self.container]["ext"]
-        out = src.with_name(f"{src.stem}.cf.archive-crf{self.crf}{ext}")
-        if out.exists():
+        if out is None:
+            out = resolve_output(src, cs.crf, ext, OutputSpec())
+        custom_dir = path_key(out.parent) != path_key(src.parent)
+        # 运行期复查：提交/开始时的预检之后可能已过几小时，盘上情况会变
+        if same_file(src, out):
+            self.log.emit(f"[跳过] {src.name}: 输出路径与源文件相同（归档不能覆盖源片），"
+                          f"请修改输出目录或文件名")
+            self.fileDone.emit(str(src), False, "输出路径与源文件相同")
+            return False
+        if os.path.lexists(out):
             # 存档成品不做静默覆盖（含验证未过的保留件——2026-12-06 起验证
             # 未过不再删成品）；要重编需先手动移走/删除已有文件
             self.log.emit(f"[跳过] {src.name}: 输出已存在（不覆盖，请先处理已有文件）")
-            self.fileDone.emit(src.name, False, "输出已存在")
+            self.fileDone.emit(str(src), False, "输出已存在")
             return False
+        if custom_dir:
+            self.log.emit(f"  输出 → {out}")
+            try:
+                ensure_output_dir(out)    # 预检时已建；中途被移走也能补回
+            except OutputError as e:
+                self.log.emit(f"[跳过] {src.name}: {e}")
+                self.fileDone.emit(str(src), False, "输出目录不可用")
+                return False
 
         # 像素格式映射（严格元数据一致只保证表内格式）：4:2:2/4:4:4 等
         # 不支持源在此预检拒绝，不空转编码
@@ -168,13 +216,18 @@ class ArchiveWorker(QThread):
             self.log.emit(f"[跳过] {src.name}: 源像素格式超出严格一致支持范围"
                           f"（仅 yuv420p / yuv420p10le 可保持输出元数据一致），"
                           f"请用 ffmpeg 直编或先转 4:2:0")
-            self.fileDone.emit(src.name, False, "源像素格式不支持")
+            self.fileDone.emit(str(src), False, "源像素格式不支持")
             return False
         cs.bit_depth, _ = pix
-        free = shutil.disk_usage(out.parent).free
-        if free < src.stat().st_size / 4:
-            self.log.emit(f"⚠ {src.name}: 输出盘剩余 {human_size(free)}，"
-                          f"建议至少留源片体积 25% 的余量")
+        # 分片写在源片目录、成品写在输出目录（默认二者同盘）：各自提醒余量
+        free_checks = [(src.parent, "源片盘" if custom_dir else "输出盘")]
+        if custom_dir:
+            free_checks.append((out.parent, "输出盘"))
+        for d, label in free_checks:
+            free = shutil.disk_usage(d).free
+            if free < src.stat().st_size / 4:
+                self.log.emit(f"⚠ {src.name}: {label}剩余 {human_size(free)}，"
+                              f"建议至少留源片体积 25% 的余量")
 
         cont_label = VIDEO_CONTAINERS[self.container]["label"]
         self.log.emit(f"▶ {src.name}: {info.width}x{info.height}@{info.fps:.3f} "
@@ -193,41 +246,50 @@ class ArchiveWorker(QThread):
                 on_process=self._on_proc)
         except PassthroughCanceled:
             self.log.emit(f"  {src.name}: 已放弃，分片与残件已删除")
-            self.fileDone.emit(src.name, False, "已放弃")
+            self.fileDone.emit(str(src), False, "已放弃")
+            return False
+        except OutputError as e:
+            # 编码途中才暴露的输出位置问题（如输出目录被换成指回源片目录的联接点），
+            # 合并前拦下：此时分片都还在，改好输出位置重跑只需补合并
+            self.log.emit(f"  [错误] {e}")
+            self.log.emit("  已编好的分片保留：修正输出位置后重新开始，只需补合并、不用重编")
+            self.fileDone.emit(str(src), False, "输出位置失效（分片保留）")
             return False
         self._proc = None
         if result == "pause":
             self.log.emit(f"  {src.name}: 已暂停——分片保留，可随时关闭软件；"
                           f"重新加入该源片点「继续存档」即可续跑")
-            self.fileDone.emit(src.name, False, "已暂停（可续跑）")
+            self.fileDone.emit(str(src), False, "已暂停（可续跑）")
             return False
         if result != "ok":
             self.log.emit("  存档失败：分片与残件已删除（源片保留）")
-            self.fileDone.emit(src.name, False, "存档失败")
+            self.fileDone.emit(str(src), False, "存档失败")
             return False
-        self.log.emit(f"✓ {out.name}  编码 {time.perf_counter() - t0:.0f}s / "
-                      f"{human_size(out.stat().st_size)}")
+        # 输出到别的目录时点名完整路径（成品不在源片旁边，得让人找得到）
+        self.log.emit(f"✓ {out if custom_dir else out.name}  编码 "
+                      f"{time.perf_counter() - t0:.0f}s / {human_size(out.stat().st_size)}")
 
         verdict = self._verify(src, out)
         pd = parts_dir(src, cs)
         if verdict == "pass":
             shutil.rmtree(pd, ignore_errors=True)   # 验证通过才清分片
-            self.fileDone.emit(src.name, True, out.name)
+            self.fileDone.emit(str(src), True, out.name)
             return True
         # 验证未过/被放弃：成品保留（2026-12-06 用户定版——校验误报不该让
         # 几小时编码白费，配合 logs/ 事后排查）。分片内容已合并进成品，清掉
         # 省空间；成品保持 .cf.archive 终名，重跑同源片会被"输出已存在"拦住，
         # 复检用 --verify-only，人工处置后再归档
         shutil.rmtree(pd, ignore_errors=True)
+        where = out if custom_dir else out.name
         if verdict == "cancel":
-            self.log.emit(f"  已放弃验证：成品已保留在 {out.name}"
+            self.log.emit(f"  已放弃验证：成品已保留在 {where}"
                           f"（未验证，请勿直接当成品归档）")
-            self.fileDone.emit(src.name, False, "已放弃验证（成品已保留）")
+            self.fileDone.emit(str(src), False, "已放弃验证（成品已保留）")
         else:
-            self.log.emit(f"  验证未通过：成品已保留在 {out.name}"
+            self.log.emit(f"  验证未通过：成品已保留在 {where}"
                           f"（未归档，请勿直接当成品使用；可复查校验输出或"
                           f"用 --verify-only 复检）")
-            self.fileDone.emit(src.name, False, "验证未通过（成品已保留）")
+            self.fileDone.emit(str(src), False, "验证未通过（成品已保留）")
         return False
 
     def _verify(self, src: Path, out: Path) -> str:
@@ -253,16 +315,19 @@ def run_seg_secs() -> int:
     return SEG_SECS
 
 
-VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".ts", ".m2ts", ".flv"}
+VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".avi", ".webm", ".mov", ".ts", ".m2ts", ".flv"}
 
 
 @dataclass
 class _ApiGroup:
-    """一次 API 批量提交 = 一个分组（组内同 crf/container，组间串行调度）。"""
+    """一次 API 批量提交 = 一个分组（组内同 crf/container/输出设置，组间串行调度）。
+
+    entries 每项 = [job_id, 源片 Path, VideoInfo|None, 成品 Path]；成品路径在提交时
+    按 output_dir / name 解析定下（crispframe.output），探测回填只改第 3 项。"""
     id: int
     crf: int
     container: str
-    entries: list                 # [job_id, Path, VideoInfo|None]
+    entries: list                 # [job_id, Path, VideoInfo|None, 输出 Path]
     probing: int = 0              # 未完成探测的条数；归零才可调度
 
 
@@ -360,7 +425,35 @@ class AffinityDialog(QDialog):
         super().accept()
 
 
-class ArchivePage(QWidget):
+class _ElidedLabel(QLabel):
+    """单行省略号标签：完整文本进 tooltip，显示时按可用宽度中间省略（路径两头
+    都留得住）。水平 SizePolicy.Ignored——再长的路径也不会把窗口顶宽、不抢列表高度。"""
+    def __init__(self):
+        super().__init__()
+        self._full = ""
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setFullText(self, text: str):
+        self._full = text
+        self.setToolTip(text)
+        self._relayout()
+
+    def fullText(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._relayout()
+
+    def _relayout(self):
+        shown = self.fontMetrics().elidedText(
+            self._full, Qt.ElideMiddle, max(1, self.width() - 2 * self.margin()))
+        if shown != self.text():               # resizeEvent 里不重复触发布局
+            super().setText(shown)
+
+
+class ArchivePage(Canvas):
     """存档压缩页：拖入视频 + CRF 旋钮 + 暂停/放弃 + 逐核相关性 + 进度与验证日志。"""
 
     taskProgress = Signal(str, int, int)   # 上浮给主窗口（托盘 tooltip）
@@ -374,6 +467,16 @@ class ArchivePage(QWidget):
         self._gen = 0                  # 清空即换代：在途探测的回填按代丢弃
         self.worker: ArchiveWorker | None = None
         self._affinity_ids: list[int] | None = None   # None=不干预
+        # 输出目标预演：源路径字符串 → (成品路径 | None, 原因 | None)；编码中的行
+        # 冻结显示开始时定下的计划（_PLANNED_ROLE）
+        self._plans: dict[str, tuple[Path | None, str | None]] = {}
+        self._plans_error: str | None = None
+        self._manual_outputs: list[str] = []   # 本批手动任务占用的成品路径（冲突预检）
+        # 文本框输入防抖：停顿 300ms 再做全列表演算
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(300)
+        self._preview_timer.timeout.connect(self._sync_output_preview)
         self.setAcceptDrops(True)
 
         # —— API 服务状态（开关在下方 UI 行；引擎与手动任务共用） ——
@@ -386,137 +489,417 @@ class ArchivePage(QWidget):
         self._bridge.resumeRequested.connect(self._api_do_resume)
         self._api_groups: list[_ApiGroup] = []     # 待调度的 API 分组（FIFO）
         self._api_seq = 0
-        self._api_active_group: _ApiGroup | None = None
-        self._api_current: Path | None = None      # worker 正在处理的文件
-        self._api_job_by_path: dict[Path, int] = {}   # 活动组内 全路径→job_id
+        self._api_workers: dict[ArchiveWorker, tuple[int, Path, Path]] = {}
+        self._api_progress_slots: dict[ArchiveWorker, int] = {}
+        self._api_parallel = 1
+        self._api_had_failure = False
         self._queue_paused = False                 # 引擎级暂停：冻结 API 队列调度
         self._api_stopping = False                 # 托盘退出软停：不再启动后续组
 
-        v = QVBoxLayout(self)
-        v.setContentsMargins(48, 32, 48, 24)
-        title = QLabel("存档压缩")
-        title.setStyleSheet("font-size:22px;font-weight:bold;")
-        v.addWidget(title)
-        sub = QLabel("SVT-AV1 恒定画质分段直编 · 暂停后可关闭软件、重新打开自动续跑 · "
-                     "保留全部音轨/字幕/章节 · 位深/色彩/时基跟随源片 · 容器可选 · "
-                     "编码后自动验证完整性")
-        sub.setStyleSheet("color:#9aa0a8;")
-        sub.setWordWrap(True)
-        v.addWidget(sub)
+        self.dark = QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+        self.setMinimumSize(810, 490)
+        self._icons = []
+        self._theme_mode = "system"
 
-        self.drop = QPushButton("＋ 拖入视频文件，或点击选择")
-        self.drop.setObjectName("dropZone")
-        self.drop.setFixedHeight(120)
+        def label(text, role="caption"):
+            w = QLabel(text)
+            w.setObjectName(role)
+            return w
+
+        def button(text, callback, symbol=None, obj="", tip=""):
+            b = QPushButton(text)
+            b.setObjectName(obj)
+            b.setCursor(Qt.PointingHandCursor)
+            if tip:
+                b.setToolTip(tip)
+            b.setAccessibleName(text or tip)
+            if callback:
+                b.clicked.connect(callback)
+            if symbol:
+                self._icons.append((b, symbol))
+                b.setIconSize(QSize(18, 18))
+            return b
+
+        def line():
+            divider = QWidget()
+            divider.setFixedHeight(1)
+            divider.setObjectName("divider")
+            return divider
+
+        def horizontal(parent, gap=8):
+            h = QHBoxLayout()
+            h.setSpacing(gap)
+            parent.addLayout(h)
+            return h
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(21, 15, 21, 16)
+        layout.setSpacing(10)
+        head = horizontal(layout)
+        logo = QLabel()
+        self._logo = logo
+        logo.setFixedSize(44, 44)
+        head.addWidget(logo)
+        head.addWidget(label("CrispFrame", "brand"))
+        head.addStretch()
+        self.aff_btn = button("处理器", self._open_affinity, "cpu",
+                              tip="设置 CPU 相关性，编码中即时生效")
+        head.addWidget(self.aff_btn)
+        self.api_button = button("API 服务", self._show_api, "api",
+                                 tip="设置本机 API、端口及并行通道")
+        head.addWidget(self.api_button)
+        self.theme_button = button("", self._show_themes, "theme", "small", "外观：跟随系统")
+        head.addWidget(self.theme_button)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        layout.addLayout(body, 1)
+        self.queue = Glass(self, "queue")
+        body.addWidget(self.queue, 1)
+        q = QVBoxLayout(self.queue)
+        q.setContentsMargins(19, 17, 19, 13)
+        q.setSpacing(9)
+        tools = horizontal(q)
+        self.queue_title = label("视频队列", "heading")
+        tools.addWidget(self.queue_title)
+        tools.addStretch()
+        rm = button("移除", self._remove_selected, tip="移除选中的视频（Delete）")
+        clear = button("清空", self._clear, tip="清空列表，不删除源文件")
+        self._list_btns = (clear, rm)
+        tools.addWidget(rm)
+        tools.addWidget(clear)
+        self.add_btn = button("添加视频", self._pick, "plus", "add", "选择视频（Ctrl+O）")
+        tools.addWidget(self.add_btn)
+        self.drop = DropButton(self)
         self.drop.clicked.connect(self._pick)
-        v.addWidget(self.drop)
-
+        q.addWidget(self.drop, 1)
         self.file_list = QListWidget()
+        self.file_list.setAccessibleName("待归档视频")
+        self.file_list.setItemDelegate(QueueDelegate(self))
+        self.file_list.setSelectionMode(QListWidget.ExtendedSelection)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.file_list.setMouseTracking(True)
+        self.file_list.setUniformItemSizes(True)
         self.file_list.setVisible(False)
-        v.addWidget(self.file_list, 1)
+        q.addWidget(self.file_list, 1)
 
-        crow = QHBoxLayout()
-        crow.addWidget(QLabel("输出容器"))
-        self.container_box = QComboBox()
-        self._containers = available_containers("svtav1")
-        for key, spec in self._containers.items():
-            self.container_box.addItem(f"{spec['label']} — {spec['note']}", key)
-        self.container_box.setCurrentIndex(0)     # 默认 MKV
-        self.container_box.currentIndexChanged.connect(
-            lambda _: (self.tip.setText(self._tip_text()),
-                       self._sync_crf(self.crf_slider.value())))
-        crow.addWidget(self.container_box, 1)
-        self.aff_btn = QPushButton("设置相关性…")
-        self.aff_btn.setToolTip("逐逻辑处理器勾选（大核/小核分组），编码中确认即时生效；"
-                                "默认不干预")
-        self.aff_btn.clicked.connect(self._open_affinity)
-        crow.addWidget(self.aff_btn)
-        self.shutdown_cb = QCheckBox("完成后关机")
-        self.shutdown_cb.setToolTip("全部任务成功完成后 60 秒自动关机（挂机过夜用；"
-                                    "期间可点「取消关机」）")
-        crow.addWidget(self.shutdown_cb)
-        v.addLayout(crow)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel("画质 CRF"))
+        self.inspector = Glass(self)
+        self.inspector.setFixedWidth(342)
+        body.addWidget(self.inspector)
+        right = QVBoxLayout(self.inspector)
+        right.setContentsMargins(21, 18, 16, 16)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right.addWidget(scroll)
+        pane = QWidget()
+        pane.setObjectName("details")
+        scroll.setWidget(pane)
+        settings = QVBoxLayout(pane)
+        settings.setContentsMargins(1, 0, 6, 0)
+        settings.setSpacing(9)
+        heading = horizontal(settings)
+        heading.addWidget(label("归档设置", "heading"))
+        heading.addStretch()
+        heading.addWidget(label("SVT-AV1", "tag"))
+        reset = button("", self._reset_settings, "reset", "small", "恢复默认画质、容器和输出设置")
+        heading.addWidget(reset)
+        settings.addSpacing(2)
+        crf = horizontal(settings)
+        crf.addWidget(label("画质", "subtitle"))
+        crf.addStretch()
+        self.crf_lab = label("CRF 30", "value")
+        crf.addWidget(self.crf_lab)
         self.crf_slider = QSlider(Qt.Horizontal)
         self.crf_slider.setRange(22, 35)
         self.crf_slider.setValue(30)
+        self.crf_slider.setMinimumHeight(26)
+        self.crf_slider.setAccessibleName("画质 CRF，越小越清晰")
+        self.crf_slider.setToolTip(self._notes_text())
         self.crf_slider.valueChanged.connect(self._sync_crf)
-        row.addWidget(self.crf_slider, 1)
-        self.crf_lab = QLabel("CRF 30")
-        self.crf_lab.setMinimumWidth(64)
-        row.addWidget(self.crf_lab)
-        v.addLayout(row)
-        self.crf_notes = QLabel(self._notes_text())
-        self.crf_notes.setStyleSheet("color:#8a8f98;font-size:11px;")
-        v.addWidget(self.crf_notes)
-        self.tip = QLabel(self._tip_text())
-        self.tip.setStyleSheet("color:#8a8f98;font-size:11px;")
+        settings.addWidget(self.crf_slider)
+        scale = horizontal(settings)
+        scale.addWidget(label("更清晰"))
+        scale.addStretch()
+        self.crf_notes = label("均衡 · 推荐", "tag")
+        scale.addWidget(self.crf_notes)
+        scale.addStretch()
+        scale.addWidget(label("更小体积"))
+        settings.addSpacing(3)
+        settings.addWidget(label("输出容器", "subtitle"))
+        self.container_box = ArchiveCombo()
+        self.container_box.setAccessibleName("输出容器")
+        self._containers = available_containers("svtav1")
+        for key, spec in self._containers.items():
+            self.container_box.addItem(spec["label"], key)
+            self.container_box.setItemData(self.container_box.count()-1, spec["note"], Qt.ToolTipRole)
+        self.container_box.setCurrentIndex(0)
+        settings.addWidget(self.container_box)
+        self.container_hint = label("")
+        self.container_hint.setWordWrap(True)
+        settings.addWidget(self.container_hint)
+        self.container_box.currentIndexChanged.connect(self._container_changed)
+        self._container_changed()
+        settings.addWidget(line())
+        settings.addWidget(label("保存到", "subtitle"))
+        dest = horizontal(settings)
+        self.out_dir = QLineEdit()
+        self.out_dir.setAccessibleName("输出目录")
+        self.out_dir.setPlaceholderText("与源视频相同的文件夹")
+        self.out_dir.setClearButtonEnabled(True)
+        self.out_dir.setToolTip("留空时保存在源文件夹。更换输出目录不影响已完成分片的续跑。")
+        dest.addWidget(self.out_dir, 1)
+        self.out_browse = button("", self._pick_out_dir, "folder", "small", "浏览输出目录")
+        dest.addWidget(self.out_browse)
+        settings.addWidget(label("文件名模板", "subtitle"))
+        self.name_box = ArchiveCombo()
+        self.name_box.setEditable(True)
+        self.name_box.setAccessibleName("文件名模板")
+        self.name_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.name_box.addItems(NAME_PRESETS)
+        self.name_box.setCurrentIndex(-1)
+        self.name_box.setEditText(DEFAULT_NAME)
+        self.name_box.setToolTip("{name} 源文件名　{crf} 画质　{parent} 上级目录。自动追加扩展名。")
+        settings.addWidget(self.name_box)
+        self.out_preview = _ElidedLabel()
+        self.out_preview.setObjectName("caption")
+        settings.addSpacing(3)
+        settings.addWidget(line())
+        self.preview_heading = label("文件名预览", "subtitle")
+        settings.addWidget(self.preview_heading)
+        settings.addWidget(self.out_preview)
+        settings.addStretch()
+        self.tip = label(self._tip_text())
         self.tip.setWordWrap(True)
-        v.addWidget(self.tip)
+        settings.addWidget(self.tip)
 
-        arow = QHBoxLayout()
-        self.api_cb = QCheckBox("API 服务")
-        self.api_cb.setToolTip("本机 REST 服务：其他程序提交视频批量压缩、查询进度\n"
-                               "（仅监听 127.0.0.1，局域网不可访问）")
+        # Advanced settings remain live while the modeless dialog is closed.
+        self.api_dialog = QDialog(self)
+        self.api_dialog.setWindowTitle("本机 API 服务")
+        self.api_dialog.setMinimumWidth(420)
+        api = QVBoxLayout(self.api_dialog)
+        api.setContentsMargins(22, 20, 22, 20)
+        api.setSpacing(14)
+        self.api_cb = Switch("启用本机 API 服务")
         self.api_cb.toggled.connect(self._api_toggle)
-        arow.addWidget(self.api_cb)
-        arow.addWidget(QLabel("端口"))
+        self.api_cb.toggled.connect(self._refresh_api_button)
+        api.addWidget(self.api_cb)
+        api.addWidget(label("仅监听 127.0.0.1，供本机其他程序提交归档任务。"))
+        ar = horizontal(api)
+        ar.addWidget(label("监听端口", "subtitle"))
+        ar.addStretch()
         self.api_port = QSpinBox()
         self.api_port.setRange(1024, 65535)
         self.api_port.setValue(8366)
-        self.api_port.setEnabled(False)
-        arow.addWidget(self.api_port)
-        self.api_status = QLabel("未启用")
-        self.api_status.setStyleSheet("color:#8a8f98;")
-        arow.addWidget(self.api_status)
-        arow.addStretch()
-        v.addLayout(arow)
+        self.api_port.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.api_port.setMinimumWidth(95)
+        self.api_port.setAccessibleName("API 端口")
+        ar.addWidget(self.api_port)
+        pr = horizontal(api)
+        pr.addWidget(label("并行任务", "subtitle"))
+        pr.addStretch()
+        self.api_parallel = QButtonGroup(self)
+        for lanes, text in ((1, "单路"), (2, "双路")):
+            b = button(text, None)
+            b.setCheckable(True)
+            b.setChecked(lanes == self._api_parallel)
+            self.api_parallel.addButton(b, lanes)
+            pr.addWidget(b)
+        self.api_parallel.idClicked.connect(self._set_api_parallel)
+        self.api_status = label("未启用")
+        self.api_status.setWordWrap(True)
+        self.api_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        api.addWidget(self.api_status)
+        api.addWidget(button("完成", self.api_dialog.close), 0, Qt.AlignRight)
 
-        bar = QHBoxLayout()
-        clear = QPushButton("清空列表")
-        clear.clicked.connect(self._clear)
-        bar.addWidget(clear)
-        rm = QPushButton("移除选中")
-        rm.clicked.connect(self._remove_selected)
-        bar.addWidget(rm)
-        self._list_btns = (clear, rm)
-        bar.addStretch()
-        self.aff_live_btn = QPushButton("相关性…")
-        self.aff_live_btn.setVisible(False)
-        self.aff_live_btn.clicked.connect(self._open_affinity)
-        bar.addWidget(self.aff_live_btn)
-        self.abandon_btn = QPushButton("放弃")
-        self.abandon_btn.setVisible(False)
-        self.abandon_btn.setToolTip("终止任务：编码中删除分片残件、从头再来；"
-                                    "验证中成品保留（未验证）")
-        self.abandon_btn.clicked.connect(self._abandon)
+        self.dock = Glass(self)
+        layout.addWidget(self.dock)
+        dock = QVBoxLayout(self.dock)
+        dock.setContentsMargins(18, 14, 18, 14)
+        dock.setSpacing(7)
+        bar = horizontal(dock)
+        self.log_btn = button("日志", None, "log", tip="展开或收起运行日志（Ctrl+L）")
+        self.log_btn.setCheckable(True)
+        bar.addWidget(self.log_btn)
+        self.status = _ElidedLabel()
+        self.status.setObjectName("status")
+        self.status.setFullText("等待添加视频")
+        bar.addWidget(self.status, 1)
+        self.shutdown_cb = Switch("完成后关机")
+        self.shutdown_cb.setToolTip("全部成功后倒计时 60 秒，可随时取消关机")
+        bar.addWidget(self.shutdown_cb)
+        self.abandon_btn = button("放弃", self._confirm_abandon, obj="stopBtn",
+                                  tip="终止任务并丢弃未完成的编码分片")
         bar.addWidget(self.abandon_btn)
-        self.pause_btn = QPushButton("暂停")
-        self.pause_btn.setVisible(False)
-        self.pause_btn.setToolTip("立即暂停：当前段作废、已完成段保留，"
-                                  "可随时关闭软件；重新加入源片即可续跑")
-        self.pause_btn.clicked.connect(self._pause)
+        self.pause_btn = button("暂停", self._pause, tip="暂停并保留已完成分片")
         bar.addWidget(self.pause_btn)
-        self.start_btn = QPushButton("开始存档")
-        self.start_btn.setObjectName("startBtn")
-        self.start_btn.setEnabled(False)
-        self.start_btn.clicked.connect(self._start)
+        self.start_btn = button("开始存档", self._start, obj="startBtn")
         bar.addWidget(self.start_btn)
-        self.cancel_sd_btn = QPushButton("取消关机")
-        self.cancel_sd_btn.setVisible(False)
-        self.cancel_sd_btn.setObjectName("stopBtn")
-        self.cancel_sd_btn.clicked.connect(self._cancel_shutdown)
+        self.cancel_sd_btn = button("取消关机", self._cancel_shutdown, obj="stopBtn")
+        self.cancel_sd_btn.hide()
         bar.addWidget(self.cancel_sd_btn)
-        v.addLayout(bar)
         self._sd_timer: QTimer | None = None
-
         self.bar = QProgressBar()
-        v.addWidget(self.bar)
+        self.bar.setAccessibleName("归档进度")
+        self.bar.setValue(0)
+        self.progress = QWidget()
+        tracks = QVBoxLayout(self.progress)
+        tracks.setContentsMargins(0, 0, 0, 0)
+        tracks.addWidget(self.bar)
+        self.api_progress_panel = QWidget()
+        progress_grid = QGridLayout(self.api_progress_panel)
+        progress_grid.setContentsMargins(0, 0, 0, 0)
+        progress_grid.setHorizontalSpacing(16)
+        progress_grid.setVerticalSpacing(4)
+        self._api_progress_items = []
+        for slot in range(2):
+            lane = label(f"通道 {slot + 1} · 等待任务")
+            lane.setTextFormat(Qt.PlainText)
+            lane.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            meter = QProgressBar()
+            meter.setRange(0, 1)
+            meter.setValue(0)
+            progress_grid.addWidget(lane, 0, slot)
+            progress_grid.addWidget(meter, 1, slot)
+            progress_grid.setColumnStretch(slot, 1)
+            self._api_progress_items.append((lane, meter))
+        self.api_progress_panel.hide()
+        tracks.addWidget(self.api_progress_panel)
+        dock.addWidget(self.progress)
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumHeight(180)
-        v.addWidget(self.log_box)
+        self.log_box.setAccessibleName("运行日志")
+        self.log_box.setPlaceholderText("任务开始后，这里会显示编码和验证记录。")
+        self.log_box.setMinimumHeight(64)
+        self.log_box.setMaximumHeight(128)
+        self.log_box.hide()
+        self.log_btn.toggled.connect(self.log_box.setVisible)
+        dock.addWidget(self.log_box)
+
+        QShortcut(QKeySequence.Open, self, activated=self._pick)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self.log_btn.click)
+        delete = QShortcut(QKeySequence.Delete, self.file_list, activated=rm.click)
+        delete.setContext(Qt.WidgetShortcut)
+        self.file_list.itemSelectionChanged.connect(self._sync_queue)
+        self.container_box.setToolTip("选择输出容器。字幕和音轨的处理方式取决于容器。")
+        self._apply_theme()
+        self.add_btn.setFocus()
+        QApplication.styleHints().colorSchemeChanged.connect(self._system_theme)
+        self._sync_buttons()
+
+        # —— 输出设置 → 成品路径预览（控件全部建好后再接信号，避免半构造期触发） ——
+        # 两个文本框走防抖：每敲一个字符都全列表演算既费 CPU，逐字输入网络路径
+        # （UNC / 断开的映射盘）时每次还要等系统超时；其余控件即时刷新
+        self.out_dir.textChanged.connect(self._queue_output_preview)
+        self.name_box.currentTextChanged.connect(self._queue_output_preview)
+        self.crf_slider.valueChanged.connect(self._queue_output_preview)   # 拖动只防抖后演算
+        self.container_box.currentIndexChanged.connect(self._sync_output_preview)
+        self.file_list.currentItemChanged.connect(lambda *_: self._sync_preview_label())
+        self._sync_output_preview()
+
+    def _system_theme(self, scheme):
+        if self._theme_mode == "system":
+            self.dark = scheme == Qt.ColorScheme.Dark
+            self._apply_theme()
+
+    def _show_themes(self):
+        menu = QMenu(self)
+        for mode, name in (("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")):
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(self._theme_mode == mode)
+            action.setData(mode)
+        selected = menu.exec(self.theme_button.mapToGlobal(self.theme_button.rect().bottomLeft()))
+        if selected:
+            self._theme_mode = selected.data()
+            self.theme_button.setToolTip("外观：" + selected.text())
+            self.dark = (QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+                         if self._theme_mode == "system" else self._theme_mode == "dark")
+            self._apply_theme()
+        menu.deleteLater()
+
+    def _apply_theme(self):
+        self.setStyleSheet(stylesheet(self.dark))
+        for b, symbol in self._icons:
+            color = ("#9dcaff" if self.dark else "#125dc5") if symbol == "plus" else (
+                     "#e3edff" if self.dark else "#263d61")
+            b.setIcon(icon(symbol, color))
+        logo = QPixmap(132, 132)
+        logo.fill(Qt.transparent)
+        paint = QPainter(logo)
+        film(paint, QRectF(0, 0, 132, 132))
+        paint.end()
+        logo.setDevicePixelRatio(3)
+        self._logo.setPixmap(logo)
+        self.update()
+        self.file_list.viewport().update()
+        self.out_preview._relayout()
+
+    def _container_changed(self, *_):
+        spec = self._containers[self._container_key()]
+        self.container_hint.setText(spec["note"])
+        self.container_hint.setToolTip(spec["note"])
+
+    def _reset_settings(self):
+        self.crf_slider.setValue(30)
+        self.container_box.setCurrentIndex(0)
+        self.out_dir.clear()
+        self.name_box.setEditText(DEFAULT_NAME)
+        self.flush_output_preview()
+
+    def _show_api(self):
+        self.api_dialog.show()
+        self.api_dialog.raise_()
+        self.api_dialog.activateWindow()
+
+    def _refresh_api_button(self):
+        self.api_button.setText("API 已开启" if self.api_server is not None else "API 服务")
+
+    def _confirm_abandon(self):
+        from PySide6.QtWidgets import QMessageBox
+        if not self._workers():
+            return
+        answer = QMessageBox.question(
+            self, "放弃本批存档？",
+            "编码中的分片会被丢弃，验证中的成品会保留但未经验证。\n如需保留已完成的分片，请选择暂停。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes and self._workers():
+            self._abandon()
+
+    def _sync_queue(self):
+        count = self.file_list.count()
+        busy = bool(self._workers())
+        self.queue_title.setText(f"视频队列 · {count}" if count else "视频队列")
+        if self.queue.solid != bool(count):
+            self.queue.solid = bool(count)
+            self.queue.update()
+        self.drop.setVisible(not count)
+        self.file_list.setVisible(bool(count))
+        clear, rm = self._list_btns
+        clear.setVisible(bool(count))
+        rm.setVisible(bool(count))
+        clear.setEnabled(bool(count) and not busy)
+        rm.setEnabled(bool(self.file_list.selectedItems()) and not busy)
+        if not busy and count:
+            msg = f"正在读取 {len(self._probing)} 个视频" if self._probing else f"已添加 {count} 个视频"
+            if self._plans_error:
+                msg = "输出设置有误：" + self._plans_error
+            elif any(err for _, err in self._plans.values()):
+                msg = "部分文件无法输出，请检查队列中的提示"
+            self.status.setFullText(msg)
+
+    def dragLeaveEvent(self, event):
+        self.dragging = False
+        self.drop.update()
+        event.accept()
+
+    def _queue_output_preview(self, *_):
+        self._preview_timer.start()
+
+    def flush_output_preview(self):
+        """立即执行挂起的预演（测试 / 开始前需要读到最新结果时用）。"""
+        self._sync_output_preview()
 
     # —— 文件管理 ——
     def _pick(self):
@@ -526,12 +909,17 @@ class ArchivePage(QWidget):
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
+            self.dragging = True
+            self.drop.update()
             e.acceptProposedAction()
 
     def dragMoveEvent(self, e):
         e.acceptProposedAction()
 
     def dropEvent(self, e):
+        self.dragging = False
+        self.drop.update()
+        e.acceptProposedAction()
         files = [Path(u.toLocalFile()) for u in e.mimeData().urls()]
         self.set_files([f for f in files if f.suffix.lower() in VIDEO_EXTS])
 
@@ -542,16 +930,19 @@ class ArchivePage(QWidget):
         gen = self._gen
         for p in paths:
             if (p in self._probing or any(s == p for s, _ in self._items)
-                    or self.file_list.findItems(str(p), Qt.MatchExactly)):
+                    or self._row_of(p) >= 0):
                 continue
             self._probing.add(p)
-            self.file_list.addItem(str(p))
+            it = QListWidgetItem()
+            it.setData(Qt.UserRole, str(Path(p)))    # 键 = 源片路径；显示文本另算
+            self.file_list.addItem(it)
             w = ProbeWorker([p])
             self._probe_workers.append(w)
             w.probed.connect(lambda ps, info, err, g=gen: self._on_probed(ps, info, err, g))
             w.finished.connect(
                 lambda w=w: self._probe_workers.remove(w) if w in self._probe_workers else None)
             w.start()
+        self._sync_output_preview()
 
     def _on_probed(self, path_str: str, info, err: str, gen: int = -1):
         p = Path(path_str)
@@ -573,18 +964,31 @@ class ArchivePage(QWidget):
                                 f"点「继续存档」将从断点继续（CRF/容器需与上次一致）")
         self._sync_buttons()
 
+    def _row_of(self, p: Path) -> int:
+        """源片路径 → 列表行号（-1 = 不在）。列表按 Qt.UserRole 存路径键控——
+        显示文本可能带第二行成品路径，不能拿文本匹配。"""
+        key = str(Path(p))
+        for r in range(self.file_list.count()):
+            if self.file_list.item(r).data(Qt.UserRole) == key:
+                return r
+        return -1
+
     def _take_item(self, p: Path):
-        for it in self.file_list.findItems(str(p), Qt.MatchExactly):
-            self.file_list.takeItem(self.file_list.row(it))
+        while (r := self._row_of(p)) >= 0:
+            self.file_list.takeItem(r)
+        self._sync_output_preview()
 
     def _remove_selected(self):
         for it in self.file_list.selectedItems():
-            p = Path(it.text())
+            p = Path(it.data(Qt.UserRole))
             if p in self._probing:
                 continue    # 探测中的无法取消，等回填后再移除
             self._items = [x for x in self._items if x[0] != p]
             self.file_list.takeItem(self.file_list.row(it))
         self._sync_buttons()
+        self._sync_output_preview()
+        if not self.file_list.count():
+            self.status.setFullText("等待添加视频")
 
     def _clear(self):
         self._gen += 1                 # 在途探测的回填按代丢弃，防"隐形"文件
@@ -593,11 +997,14 @@ class ArchivePage(QWidget):
         self.file_list.clear()
         self.file_list.setVisible(False)
         self._sync_buttons()
+        self._sync_output_preview()
         self.drop.setVisible(True)
+        if not self._workers():
+            self.status.setFullText("等待添加视频")
 
     def is_busy(self) -> bool:
         """主窗口托盘保活判断：任务运行中或 API 队列有待跑组 = True。"""
-        return self.worker is not None or bool(self._api_groups)
+        return self.worker is not None or bool(self._api_workers) or bool(self._api_groups)
 
     def halt(self):
         """托盘退出软停（主窗口调用）：当前段结束后停止，分片保留可续跑；
@@ -611,21 +1018,26 @@ class ArchivePage(QWidget):
                     self.registry.finish(e[0], "canceled", "应用退出，任务未执行")
         self._api_groups.clear()
         self._api_sync_status()
-        if self.worker:
-            self.worker.halt()
+        workers = self._workers()
+        if workers:
+            for worker in workers:
+                worker.halt()
         else:
             # 引擎空闲（只有排队组被清）：不会有 allDone 回来，必须直发终结
             # 信号，否则 gui.py 的 _quit_pending 永不解锁、退出按钮永久卡死
             self.allDone.emit(False, "已停止（队列已清空）")
 
     def _sync_buttons(self):
-        busy = self.worker is not None
+        busy = bool(self._workers())
+        self._sync_progress_display()
         self.start_btn.setEnabled(bool(self._items) and not busy)
         for b in self._list_btns:
             b.setEnabled(bool(self._items) and not busy)
         self.pause_btn.setVisible(busy)
         self.pause_btn.setEnabled(busy)
-        self.aff_live_btn.setVisible(busy)
+        self.start_btn.setVisible(not busy)
+        self.progress.setVisible(busy)
+        self._sync_queue()
         self.abandon_btn.setVisible(busy)
         self.abandon_btn.setEnabled(busy)
 
@@ -635,16 +1047,154 @@ class ArchivePage(QWidget):
                "（越小质量越高、体积越大；默认 30 是挂机存档甜点）"
 
     def _tip_text(self) -> str:
-        key = self._container_key()
-        ext = self._containers.get(key, {"ext": ".mkv"})["ext"]
-        return (f"输出到源文件所在目录（*.cf.archive-crfN{ext}）。长片的全量解码验证"
-                f"可能需要数十分钟；验证通过前请勿删除源片。")
+        return "自动验证通过前，请保留源视频。"
 
     def _container_key(self) -> str:
         return self.container_box.currentData() or "matroska"
 
     def _sync_crf(self, v: int):
         self.crf_lab.setText(f"CRF {v}")
+        self.crf_notes.setText("均衡 · 推荐" if v == 30 else "偏重画质" if v < 30 else "偏重体积")
+
+    # —— 输出目标（目录 + 文件名模板 → 成品路径；规则与校验在 crispframe.output） ——
+    def _pick_out_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择输出目录", self.out_dir.text() or "")
+        if d:
+            self.out_dir.setText(d)
+
+    def _output_spec(self) -> OutputSpec:
+        return OutputSpec(dir=self.out_dir.text(), name=self.name_box.currentText())
+
+    def _target_ext(self) -> str:
+        return VIDEO_CONTAINERS[self._container_key()]["ext"]
+
+    def _claimed_outputs(self) -> dict[str, str]:
+        """已被占用的成品路径 → 占用者（在队 API 任务 + 本批手动任务）。
+        输出目录可自定义后，不同源片可能撞到同一路径，提交/开始前据此拦冲突。"""
+        seed = self._claimed_api_outputs()
+        for o in self._manual_outputs:
+            seed.setdefault(path_key(o), "本会话手动任务")
+        return seed
+
+    def _claimed_api_outputs(self) -> dict[str, str]:
+        return {path_key(o): f"任务 #{jid}" for jid, o in self.registry.active_outputs()}
+
+    def _checked_spec(self) -> OutputSpec | None:
+        """读取并校验输出设置；不合法时日志点名、返回 None（本次开始中止）。"""
+        spec = self._output_spec()
+        try:
+            validate_spec(spec)
+        except OutputError as e:
+            self._gui_log(f"[提示] 未开始存档——{e}")
+            return None
+        return spec
+
+    def _sync_output_preview(self):
+        """输出设置一变就全列表演算（纯计算，不动盘上任何东西）：每行标出成品
+        路径或被跳过的原因；编码中的行冻结显示开始时定下的计划。"""
+        self._preview_timer.stop()           # 本次已是最新的，挂起的防抖作废
+        spec = self._output_spec()
+        listings = DirListings()             # 目录清单只取一次，逐行判断纯查表
+        try:
+            validate_spec(spec)
+            check_output_dir(spec, listings)   # 输出目录只探这一次（见 check_output_dir）
+            self._plans_error = None
+        except OutputError as e:
+            self._plans_error = str(e)
+        rows = [self.file_list.item(r) for r in range(self.file_list.count())]
+        plans: dict[str, tuple[Path | None, str | None]] = {}
+        # 占用簿只种 API 任务的成品：手动在跑批次的成品就是下面的"计划行"，
+        # 由计划行自己 claim（种进去会自己和自己撞）
+        claims = TargetClaims(self._claimed_api_outputs())
+        sources = {}                       # 本批源片：成品不得落在它们任何一个上
+        for it in rows:
+            p = Path(it.data(Qt.UserRole))
+            sources[path_key(p)] = p.name
+        # 先登记全部计划行（编码中的批次先占位），再演算其余行——两遍混在一起会
+        # 让排在前面的非计划行先占到位，轮到计划行时自己撞自己
+        for it in rows:
+            planned = it.data(_PLANNED_ROLE)
+            if planned:
+                plans[it.data(Qt.UserRole)] = (Path(planned), None)
+                claims.force(Path(planned), Path(it.data(Qt.UserRole)).name)   # 路径实际已被它占着
+        if self._plans_error is None:
+            for it in rows:
+                sp = it.data(Qt.UserRole)
+                if sp in plans:
+                    continue
+                try:
+                    out = plan_output(Path(sp), self.crf_slider.value(), self._target_ext(),
+                                      spec, claims=claims, batch_sources=sources,
+                                      create_dir=False, exists=listings.has)
+                    claims.claim(out, Path(sp).name)
+                    plans[sp] = (out, None)
+                except OutputError as e:
+                    plans[sp] = (None, str(e))
+        else:
+            for it in rows:
+                plans.setdefault(it.data(Qt.UserRole), (None, None))
+        self._plans = plans
+        custom = self._plans_error is None and is_custom(spec)
+        for it in rows:
+            self._render_item(it, custom)
+        self._sync_preview_label()
+
+    def _render_item(self, it: QListWidgetItem, custom: bool):
+        """默认输出时列表与从前一样只显示源片路径；自定义后每行多一行「→ 成品」。
+        编码中的行不管当前设置如何，都显示开始时定下的计划。"""
+        sp = it.data(Qt.UserRole)
+        show_target = custom or it.data(_PLANNED_ROLE) is not None
+        out, err = self._plans.get(sp, (None, None))
+        if err:
+            it.setText(f"{sp}\n⚠ {err}")
+            it.setToolTip(f"{sp}\n{err}")
+            it.setForeground(QColor(_WARN_COLOR))
+        elif out is not None and show_target:
+            it.setText(f"{sp}\n→ {out}")
+            it.setToolTip(f"{sp}\n→ {out}")
+            it.setData(Qt.ForegroundRole, None)
+        else:
+            it.setText(sp)
+            it.setToolTip(f"{sp}\n→ {out}" if out is not None else sp)
+            it.setData(Qt.ForegroundRole, None)
+
+    def _sync_preview_label(self):
+        """预览行跟随当前选中的文件（没有选中 = 第一行；空列表 = 示例）。"""
+        cur = self.file_list.currentItem() or (
+            self.file_list.item(0) if self.file_list.count() else None)
+        if self._plans_error is not None:
+            text, color = f"⚠ 输出设置有误：{self._plans_error}", _WARN_COLOR
+        elif cur is None:
+            spec = self._output_spec()
+            try:
+                # 示例源片带一级文件夹：含 {parent} 的模板才演算得出来
+                sample = resolve_output(Path("示例文件夹") / "示例.mkv",
+                                        self.crf_slider.value(), self._target_ext(),
+                                        spec).name
+                d = normalize_dir(spec.dir)
+                text = "输出 → " + (os.path.join(str(d), sample) if d
+                                   else os.path.join("源文件所在目录", sample))
+                color = _PREVIEW_COLOR
+            except OutputError as e:      # 与具体源片无关的模板问题（如保留设备名）
+                text, color = f"⚠ {e}", _WARN_COLOR
+        else:
+            out, err = self._plans.get(cur.data(Qt.UserRole), (None, None))
+            if err:
+                text, color = f"⚠ {err}", _WARN_COLOR
+            else:
+                text, color = f"输出 → {out}", _PREVIEW_COLOR
+            n_bad = sum(e is not None for _, e in self._plans.values())
+            if n_bad:
+                text += f"　（{n_bad} 个文件的输出目标有问题，开始时会被跳过）"
+                color = _WARN_COLOR
+        self.preview_heading.setText("输出提示" if color == _WARN_COLOR else "保存位置预览")
+        self.out_preview.setFullText(text)
+        style = "warning" if color == _WARN_COLOR else "caption"
+        if self.out_preview.objectName() != style:
+            self.out_preview.setObjectName(style)
+            self.out_preview.style().unpolish(self.out_preview)
+            self.out_preview.style().polish(self.out_preview)
+        self._sync_queue()
 
     # —— 相关性 ——
     def _open_affinity(self):
@@ -652,89 +1202,145 @@ class ArchivePage(QWidget):
         if dlg.exec() and dlg.selected_ids:
             self._affinity_ids = dlg.selected_ids
             self._gui_log(f"相关性：CPU {', '.join(map(str, sorted(self._affinity_ids)))}"
-                                f"（{'已即时生效' if self.worker else '下一段起生效'}）")
-            if self.worker:
-                self.worker.set_affinity(self._affinity_ids)
+                                f"（{'已即时生效' if self._workers() else '下一段起生效'}）")
+            for worker in self._workers():
+                worker.set_affinity(self._affinity_ids)
+
+    def _workers(self):
+        return ([self.worker] if self.worker else []) + list(self._api_workers)
+
+    def _set_api_parallel(self, lanes: int):
+        self._api_parallel = lanes
+        self._api_maybe_start()
+        self._api_sync_status()
+        self._sync_progress_display()
+
+    def _sync_progress_display(self):
+        dual = self.worker is None and (self._api_parallel == 2 or len(self._api_workers) == 2)
+        self.api_progress_panel.setVisible(dual)
+        self.bar.setVisible(not dual)
+        if not dual and len(self._api_progress_slots) == 1:
+            slot = next(iter(self._api_progress_slots.values()))
+            _, lane_bar = self._api_progress_items[slot]
+            self.bar.setRange(0, lane_bar.maximum())
+            self.bar.setValue(lane_bar.value())
 
     # —— 运行 ——
     def _on_fps(self, fps: float):
         """实时帧率上顶层窗口标题（ArchivePage 是中央控件，自身标题不可见）。"""
         self.window().setWindowTitle(
             f"CrispFrame — 存档中 · 实时 {fps:.1f} 帧/s")
-        j = self._api_job_by_path.get(self._api_current) \
-            if self._api_current is not None else None
-        if j is not None:
-            self.registry.set_fps(j, fps)
+        lane = self._api_workers.get(self.sender())
+        if lane:
+            self.registry.set_fps(lane[0], fps)
 
     def _gui_log(self, msg: str):
         """GUI 日志框 + 会话文件双写（内存框关窗即失，文件保留 1 天）。"""
         box = self.log_box
         box.append(msg)
+        self.status.setFullText(msg.replace("\n", " "))
         run_log().info(msg)
 
     def _on_worker_log(self, msg: str):
         self._gui_log(msg)
 
     def _on_task_progress(self, name: str, dn: int, t: int):
+        worker = self.sender()
+        lane = self._api_workers.get(worker)
+        if lane:
+            self.registry.set_progress(lane[0], dn, t)
+            _, lane_bar = self._api_progress_items[self._api_progress_slots[worker]]
+            if t:
+                lane_bar.setMaximum(t)
+                lane_bar.setValue(dn)
+            if not self.api_progress_panel.isHidden():
+                return
         if t:
             self.bar.setMaximum(t)
             self.bar.setValue(dn)
-        j = self._api_job_by_path.get(self._api_current) \
-            if self._api_current is not None else None
-        if j is not None:
-            self.registry.set_progress(j, dn, t)
 
     def _start(self):
-        if self.worker or not self._items:
+        if self._workers() or not self._items:
             return
+        spec = self._checked_spec()
+        if spec is None:
+            return
+        listings = DirListings()
+        try:
+            # 输出目录只探这一次（顺手建出来）：不可达的网络路径上逐行访问会冻住
+            # 界面几十秒到几分钟
+            check_output_dir(spec, listings, create=True)
+        except OutputError as e:
+            self._gui_log(f"[提示] 未开始存档——{e}")
+            return
+        crf, ext = self.crf_slider.value(), self._target_ext()
+        # 按列表显示顺序处理（_items 是探测完成顺序，谁先探完是随机的）：冲突时
+        # "先到者产出"必须是用户看得见的那一行，也与预览逐行标出的一致
+        row_of = {self.file_list.item(r).data(Qt.UserRole): r
+                  for r in range(self.file_list.count())}
+        batch = sorted(list(self._items),
+                       key=lambda x: row_of.get(str(Path(x[0])), len(row_of)))
+        # 开始前预检（逐文件）：解析成品路径、不覆盖源片/已有成品、批内不撞路径、
+        # 输出目录可建。有问题的文件当场在日志点名原因，并随批次交给 Worker 报
+        # "未完成"（留在列表里便于改设置后重跑）——不能在这里悄悄剔除，否则其余
+        # 文件全成功会报"全部完成"并放行「完成后关机」
+        claims = TargetClaims(self._claimed_outputs())
+        batch_sources = {path_key(s): s.name for s, _ in batch}
+        ready: list[tuple] = []
+        for src, info in batch:
+            try:
+                out = plan_output(src, crf, ext, spec, claims=claims,
+                                  batch_sources=batch_sources,
+                                  create_dir=False, exists=listings.has)
+            except OutputError as e:
+                self._gui_log(f"[跳过] {src.name}: {e}")
+                ready.append((src, info, None, str(e)))
+                continue
+            claims.claim(out, src.name)
+            r = self._row_of(src)
+            if r >= 0:
+                self.file_list.item(r).setData(_PLANNED_ROLE, str(out))
+            ready.append((src, info, out, None))
+        self._sync_output_preview()
+        self._manual_outputs = [str(i[2]) for i in ready if i[2] is not None]
         self._queue_paused = False         # 手动开始 = 显式恢复引擎
-        self._api_begin_worker(list(self._items), self.crf_slider.value(),
-                               self._container_key())
+        self._api_begin_worker(ready, crf, self._container_key())
 
-    def _api_begin_worker(self, items: list[tuple[Path, VideoInfo]],
-                          crf: int, container: str):
+    def _api_begin_worker(self, items: list[tuple], crf: int, container: str):
         """手动/API 共用的 Worker 启动与信号接线。"""
         self._cancel_shutdown(silent=True)
         self._base_title = self.window().windowTitle()
-        self._api_current = None
         self.worker = ArchiveWorker(items, crf, container,
                                     affinity_ids=self._affinity_ids)
         self.worker.taskProgress.connect(self._on_task_progress)
         self.worker.fpsTick.connect(self._on_fps)
         self.worker.log.connect(self._on_worker_log)
-        self.worker.fileStarted.connect(self._on_file_started)
         self.worker.fileDone.connect(self._on_file_done)
         self.worker.allDone.connect(self._on_all_done)
         self.worker.taskProgress.connect(self.taskProgress)   # 上浮（托盘 tooltip）
         self._sync_buttons()
+        self.status.setFullText("正在准备归档…")
         self.bar.setValue(0)
         self.worker.start()
 
-    def _on_file_started(self, path_str: str):
-        self._api_current = Path(path_str)
-        j = self._api_job_by_path.get(self._api_current)
-        if j is not None:
-            r = self.registry.get(j)
-            if r is not None and r.state == "queued":   # 已取消的任务不复活
-                self.registry.mark_running(j)
-
     def _on_file_done(self, name: str, ok: bool, msg: str):
-        # API 任务簿记账（按全路径；fileDone 信号只有 basename，借 _api_current 对上）
-        if self._api_current is not None and self._api_current.name == name:
-            j = self._api_job_by_path.pop(self._api_current, None)
-            if j is not None:
-                state = ("done" if ok else
-                         "paused" if "暂停" in msg else
+        lane = self._api_workers.get(self.sender())
+        if lane:
+            jid, source, _ = lane
+            rec = self.registry.get(jid)
+            if rec and rec.state != "canceled":
+                state = ("done" if ok else "paused" if "暂停" in msg else
                          "canceled" if "放弃" in msg else
-                         "skipped" if ("输出已存在" in msg or "像素格式" in msg)
-                         else "failed")
-                run_log().info("任务终态 %s：%s（%s）", state,
-                               self._api_current, msg)
-                self.registry.finish(j, state, msg)
-            self._api_current = None
+                         "skipped" if any(k in msg for k in (
+                             "输出已存在", "像素格式", "输出路径", "输出目录")) else "failed")
+                run_log().info("任务终态 %s：%s（%s）", state, source, msg)
+                self.registry.finish(jid, state, msg)
             self._api_sync_status()
+            return
         if ok:
-            # 完成的文件移出列表（产物已落盘），未完成的留在列表便于重跑
+            # 完成的文件移出列表（产物已落盘），未完成的留在列表便于重跑。
+            # name 是源片全路径——列表按路径键控，只拿 basename 匹配不上，
+            # 行就会一直留在列表里
             p = Path(name)
             self._items = [x for x in self._items if x[0] != p]
             self._take_item(p)
@@ -742,22 +1348,28 @@ class ArchivePage(QWidget):
             self._sync_start_text()
 
     def _on_all_done(self, ok: bool, msg: str):
-        self._gui_log(f"— {msg} —")
         self.worker = None
+        self._manual_outputs = []
+        # 本批结束：没跑完的行回到实时演算（编码期间冻结显示的是开始时的计划）
+        for r in range(self.file_list.count()):
+            self.file_list.item(r).setData(_PLANNED_ROLE, None)
+        self._sync_output_preview()
+        self._finish_workers(ok, msg)
+
+    def _finish_workers(self, ok: bool, msg: str):
+        self._gui_log(f"— {msg} —")
+        if self._workers():
+            self._sync_buttons()
+            if not self._queue_paused and not self._api_stopping:
+                self._api_requeue_paused()
+                self._api_maybe_start()
+            self._api_sync_status()
+            return
         self._sync_buttons()
+        self.status.setFullText(msg)
         self.bar.setValue(0)
         self.window().setWindowTitle(getattr(self, "_base_title", "CrispFrame — 视频归档压缩"))
         self.start_btn.setText("开始存档")
-        # 活动组收尾：没跑到的文件统一取消。暂停时剩余文件会被逐个置 paused
-        # （worker 循环逐个在段界退出），落在 paused_records 里由恢复路径重排；
-        # 此处 remaining 只剩 halt 跳过/异常残留
-        g, self._api_active_group = self._api_active_group, None
-        if g is not None:
-            for e in g.entries:
-                r = self.registry.get(e[0])
-                if r and r.state in ("queued", "running"):
-                    self._api_job_by_path.pop(e[1], None)
-                    self.registry.finish(e[0], "canceled", "任务已停止")
         if not self._queue_paused and not self._api_stopping:
             # 排空窗口里 resume 迟到的 paused 任务一并重排（Reviewer M2）；
             # 手动批次结束（点过开始=显式恢复引擎）同样让位给排队组
@@ -765,9 +1377,10 @@ class ArchivePage(QWidget):
             self._api_maybe_start()
         self.allDone.emit(ok, msg)          # 上浮（气泡通知/托盘退出排空）
         # 整个队列排空（无待跑组且未拉起下一组）才算"全部完成"，才允许关机倒计时
-        if (ok and not self._api_groups and self.worker is None
-                and self.shutdown_cb.isChecked()):
-            self._begin_shutdown_countdown()
+        if not self.is_busy() and not self.registry.paused_records():
+            if ok and not self._api_had_failure and self.shutdown_cb.isChecked():
+                self._begin_shutdown_countdown()
+            self._api_had_failure = False
         self._api_sync_status()
 
     # —— 自动关机 ——
@@ -831,7 +1444,8 @@ class ArchivePage(QWidget):
             submit_cb=self._blocking_cb(self._bridge.submitRequested),
             cancel_cb=self._blocking_cb(self._bridge.cancelRequested),
             pause_cb=self._blocking_cb(self._bridge.pauseRequested),
-            resume_cb=self._blocking_cb(self._bridge.resumeRequested))
+            resume_cb=self._blocking_cb(self._bridge.resumeRequested),
+            parallel_cb=lambda: self._api_parallel)
         srv.start()
         self.api_server = srv
         run_log().info("API 服务启动：127.0.0.1:%d", srv.port)
@@ -867,10 +1481,26 @@ class ArchivePage(QWidget):
         container = payload.get("container", "matroska")
         files = [Path(f) for f in payload["files"]]
         ext = VIDEO_CONTAINERS[container]["ext"]
+        # 输出设置（空 = 默认）：语法与绝对路径已在 HTTP 侧校验（400）；这里是逐文件
+        # 的落盘预检——渲染文件名、不盖源片与已有成品、不撞在队任务、输出目录可建。
+        # 输出目录只探一次：不可达时整单拒绝（一次系统超时，而不是每个文件等一遍）。
+        # 建目录推迟到第一个预检过关的文件之后——整单都被跳过时不留空目录
+        listings = DirListings()
+        try:
+            spec = OutputSpec(dir=payload.get("output_dir"),
+                              name=payload.get("name") or DEFAULT_NAME)
+            validate_spec(spec)
+            make_dir = check_output_dir(spec, listings) == "absent"
+        except OutputError as e:
+            raise ApiError(400, str(e)) from None
+        d = normalize_dir(spec.dir)
+        spec = OutputSpec(dir=str(d) if d else None, name=spec.name)
         self._api_seq += 1
         group = _ApiGroup(self._api_seq, crf, container, [])
         jobs, skipped = [], []
         active = self.registry.active_paths()
+        claims = TargetClaims(self._claimed_outputs())
+        batch_sources = {path_key(p): p.name for p in files if p.exists()}
         gui_paths = {x[0] for x in self._items} | self._probing
         seen: set[str] = set()
         for p in files:
@@ -884,14 +1514,25 @@ class ArchivePage(QWidget):
                 reason = "同批次内重复路径"
             elif sp in active or p in gui_paths:
                 reason = "已在本会话队列/列表中"
-            elif p.with_name(f"{p.stem}.cf.archive-crf{crf}{ext}").exists():
-                reason = "输出已存在（不覆盖；可能是已归档成品或验证未过保留件）"
+            else:
+                try:
+                    out = plan_output(p, crf, ext, spec, claims=claims,
+                                      batch_sources=batch_sources,
+                                      create_dir=False, exists=listings.has)
+                    if make_dir:                   # 预检过关才建目录，且只建一次
+                        check_output_dir(spec, create=True)
+                        make_dir = False
+                except OutputError as e:
+                    reason = str(e)
             if reason:
                 skipped.append({"path": sp, "reason": reason})
                 continue
             seen.add(sp)
-            jid = self.registry.create(sp, group.id, crf, container)
-            group.entries.append([jid, p, None])
+            out = out if out.is_absolute() else Path.cwd() / out
+            jid = self.registry.create(sp, group.id, crf, container,
+                                       spec.dir or "", spec.name, str(out))
+            claims.claim(out, f"任务 #{jid}")
+            group.entries.append([jid, p, None, out])
             group.probing += 1
             rec = self.registry.get(jid)
             jobs.append(rec.to_dict() if rec else {"id": jid, "path": sp})
@@ -932,26 +1573,73 @@ class ArchivePage(QWidget):
         self._api_sync_status()
 
     def _api_maybe_start(self):
-        """空闲且未暂停时调度队首就绪组（严格 FIFO）。"""
+        """按 FIFO 将就绪文件派发给空闲的 API Worker。"""
         if self._api_stopping or self.worker is not None or self._queue_paused:
             return
-        while self._api_groups:
+        while self._api_groups and len(self._api_workers) < self._api_parallel:
             g = self._api_groups[0]
             if g.probing > 0:
-                return                  # 队首仍在探测：等待，不越队
-            self._api_groups.pop(0)
-            live = [e for e in g.entries
-                    if (r := self.registry.get(e[0])) and r.state == "queued"]
-            if not live:
-                continue                # 全部被取消/失败：丢弃空组
-            for jid, p, _info in live:
-                self._api_job_by_path[p] = jid
-            self._api_active_group = g
-            self._gui_log(f"— API 批次 #{g.id} 开始（{len(live)} 个文件，"
-                                f"crf{g.crf} → {VIDEO_CONTAINERS[g.container]['ext']}）—")
-            self._api_begin_worker([(p, info) for _j, p, info in live],
-                                   g.crf, g.container)
-            return
+                return
+            g.entries = [e for e in g.entries
+                         if (record := self.registry.get(e[0])) and record.state == "queued"]
+            if not g.entries:
+                self._api_groups.pop(0)
+                continue
+            jid, source, info, output = g.entries[0]     # 成品路径提交时已定（output_dir / name）
+            output = Path(output)
+            if any(source == p or output == archived for _, p, archived in self._api_workers.values()):
+                return
+            g.entries.pop(0)
+            if not g.entries:
+                self._api_groups.pop(0)
+            self._api_start_worker(jid, source, info, output, g)
+
+    def _api_start_worker(self, jid, source, info, output, group):
+        self._cancel_shutdown(silent=True)
+        if not self._api_workers:
+            self._base_title = self.window().windowTitle()
+        worker = ArchiveWorker([(source, info, Path(output))], group.crf, group.container,
+                               self._affinity_ids)
+        self._api_workers[worker] = jid, source, output
+        slot = next(i for i in range(2) if i not in self._api_progress_slots.values())
+        self._api_progress_slots[worker] = slot
+        label, lane_bar = self._api_progress_items[slot]
+        label.setText(f"通道 {slot + 1} · {source.name}")
+        label.setToolTip(str(source))
+        lane_bar.setRange(0, 1)
+        lane_bar.setValue(0)
+        worker.taskProgress.connect(self._on_task_progress)
+        worker.taskProgress.connect(self.taskProgress)
+        worker.fpsTick.connect(self._on_fps)
+        worker.log.connect(self._on_worker_log)
+        worker.fileDone.connect(self._on_file_done)
+        worker.finished.connect(self._api_worker_finished)
+        self.registry.mark_running(jid)
+        self._gui_log(f"— API 批次 #{group.id} 开始任务 #{jid} —")
+        self._sync_buttons()
+        self._api_sync_status()
+        worker.start()
+
+    def _api_worker_finished(self):
+        worker = self.sender()
+        jid, _, _ = self._api_workers.pop(worker)
+        slot = self._api_progress_slots.pop(worker)
+        label, lane_bar = self._api_progress_items[slot]
+        label.setText(f"通道 {slot + 1} · 等待任务")
+        label.setToolTip("")
+        lane_bar.setRange(0, 1)
+        lane_bar.setValue(0)
+        rec = self.registry.get(jid)
+        if rec and rec.state == "running":
+            self.registry.finish(jid, "failed", "存档线程未报告结果")
+            rec = self.registry.get(jid)
+        worker.deleteLater()
+        ok = bool(rec and rec.state == "done")
+        if not rec or rec.state in {"failed", "canceled", "skipped"}:
+            self._api_had_failure = True
+        msg = ("已停止（进度保留，重新打开可续跑）" if self._api_stopping
+               else "任务完成" if ok else "有文件未完成存档")
+        self._finish_workers(ok, msg)
 
     def _api_do_cancel(self, job_id, result_q):
         resp = None
@@ -968,25 +1656,16 @@ class ArchivePage(QWidget):
         if rec.state in TERMINAL_STATES:
             raise ApiError(409, f"任务已结束（{rec.state}），无法取消")
         if rec.state == "running":
-            # 只终止该文件（残件随 PassthroughCanceled 删除），批内其余继续——
-            # fileDone 稍后到达会重复 finish 同一任务，幂等无害
-            if self.worker is not None:
-                self.worker.cancel_file(Path(rec.path))
+            for worker, (active_id, path, _) in self._api_workers.items():
+                if active_id == jid:
+                    worker.cancel_file(path)
+                    break
         else:
-            g_hit = False
             for g in self._api_groups:
                 before = len(g.entries)
                 g.entries = [e for e in g.entries if e[0] != jid]
                 if len(g.entries) != before:
-                    g_hit = True
                     break
-            # 活动批次内尚未轮到的任务：不在待跑组里，必须转 cancel_file——
-            # worker 循环到达时 cancel_check 立即成立（残件即删，不编码），
-            # 否则任务会在标记 canceled 后"复活"跑完（Reviewer HIGH 实证）
-            if (not g_hit and rec.state == "queued"
-                    and self._api_active_group is not None
-                    and self.worker is not None):
-                self.worker.cancel_file(Path(rec.path))
         self.registry.finish(jid, "canceled", "已取消")
         self._gui_log(f"API 取消任务 #{jid}：{Path(rec.path).name}")
         self._api_sync_status()
@@ -1014,7 +1693,10 @@ class ArchivePage(QWidget):
         return {"resumed": True, "requeued": requeued}
 
     def _api_requeue_paused(self) -> list:
-        """所有 paused 任务按原参数建新任务重排队，旧任务标记为已接管。"""
+        """所有 paused 任务按原参数建新任务重排队，旧任务标记为已接管。
+
+        输出目录 / 文件名模板 / 解析好的成品路径原样带过去：paused 期间该路径
+        一直被占着（新提交撞上会被拒），所以接管任务沿用同一路径是安全的。"""
         requeued = []
         by_settings: dict[tuple[int, str], list] = {}
         for rec in self.registry.paused_records():
@@ -1023,8 +1705,9 @@ class ArchivePage(QWidget):
             self._api_seq += 1
             g = _ApiGroup(self._api_seq, crf, container, [])
             for rec in recs:
-                nid = self.registry.create(rec.path, g.id, crf, container)
-                g.entries.append([nid, Path(rec.path), None])
+                nid = self.registry.create(rec.path, g.id, crf, container,
+                                           rec.output_dir, rec.name, rec.output)
+                g.entries.append([nid, Path(rec.path), None, Path(rec.output)])
                 g.probing += 1
                 self.registry.finish(rec.id, "canceled",
                                      f"已由任务 #{nid} 接管（分片续跑）")
@@ -1055,14 +1738,18 @@ class ArchivePage(QWidget):
 
     def _pause(self):
         self._queue_paused = True          # 手动暂停同样冻结 API 队列（点开始/恢复即续）
-        if self.worker:
-            self.worker.pause()
+        workers = self._workers()
+        if workers:
+            for worker in workers:
+                worker.pause()
             self.pause_btn.setEnabled(False)
             self._gui_log("暂停中：当前段已终止作废（已完成段保留）…")
 
     def _abandon(self):
-        if self.worker:
-            self.worker.cancel()
+        workers = self._workers()
+        if workers:
+            for worker in workers:
+                worker.cancel()
             self.abandon_btn.setEnabled(False)
             self._gui_log("放弃中：编码阶段删除分片与残件，验证阶段成品保留（未验证）…")
         else:

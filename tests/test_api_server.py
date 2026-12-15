@@ -104,10 +104,12 @@ def main() -> int:
         dir_a.mkdir()
         dir_b.mkdir()
         movie_a = dir_a / "movie.mkv"     # 同 basename 双目录：路径键控
-        movie_b = dir_b / "movie.mp4"
+        movie_b = dir_b / "movie.m4v"
         long_a = dir_a / "long.mkv"       # S4/S5 用：拉长编码窗口（~15s）
         make_src(movie_a, 3)
-        make_src(movie_b, 3)
+        mp4_source = movie_b.with_suffix(".mp4")
+        make_src(mp4_source, 3)
+        mp4_source.rename(movie_b)
         make_src(long_a, 120, w=640, h=360, rate=24)
         corrupt = td / "corrupt.mkv"
         data = movie_a.read_bytes()
@@ -174,13 +176,12 @@ def main() -> int:
         st, obj = call("POST", "/jobs", {"files": [str(long_a)]})
         lid = obj["jobs"][0]["id"]
         pump_until(lambda: jobs_state()[lid]["state"] == "running"
-                   and page.worker is not None
-                   and page.worker._proc is not None,
+                   and any(worker._proc is not None for worker in page._api_workers),
                    timeout=60, what="S4 long 进入编码且 ffmpeg 已启动")
         st, obj = call("POST", "/queue/pause")
         check("S4 pause 200", st == 200 and obj.get("paused") is True)
         pump_until(lambda: jobs_state()[lid]["state"] == "paused"
-                   and page.worker is None, timeout=30, what="S4 任务暂停落定")
+                   and not page._api_workers, timeout=30, what="S4 任务暂停落定")
         st, obj = call("GET", "/health")
         check("S4 health paused 计数", obj.get("paused") == 1 and obj.get("busy") is True)
         # 排队中的第二个文件：取消
@@ -200,7 +201,7 @@ def main() -> int:
         pump_until(lambda: jobs_state()[new_id]["state"]
                    in ("done", "failed"), timeout=300, what="S4 续跑完成",
                    dump=lambda: (f"states={[(j['id'], j['state'], j['message']) for j in page.registry.snapshot()]} "
-                                 f"worker={page.worker is not None} "
+                                 f"worker={bool(page._api_workers)} "
                                  f"groups={[(g.id, g.probing, len(g.entries)) for g in page._api_groups]} "
                                  f"paused_flag={page._queue_paused} "
                                  f"probe_workers={len(page._probe_workers)}"))
@@ -217,8 +218,7 @@ def main() -> int:
         jids = [j["id"] for j in obj["jobs"]]
         lid2, mid2 = jids[0], jids[1]
         pump_until(lambda: jobs_state()[lid2]["state"] == "running"
-                   and page.worker is not None
-                   and page.worker._proc is not None,
+                   and any(worker._proc is not None for worker in page._api_workers),
                    timeout=60, what="S5 long_b 进入编码且 ffmpeg 已启动")
         st, obj = call("POST", f"/jobs/{lid2}/cancel")
         check("S5 取消运行中任务 200", st == 200)
@@ -242,20 +242,176 @@ def main() -> int:
         jids = [j["id"] for j in obj["jobs"]]
         lid3, tid3 = jids[0], jids[1]
         pump_until(lambda: jobs_state()[lid3]["state"] == "running"
-                   and page.worker is not None
-                   and page.worker._proc is not None,
+                   and any(worker._proc is not None for worker in page._api_workers),
                    timeout=60, what="S6 long_c 进入编码且 ffmpeg 已启动")
         check("S6 前置：tiny_c 尚在排队", jobs_state()[tid3]["state"] == "queued")
         st, obj = call("POST", f"/jobs/{tid3}/cancel")
         check("S6 取消排队中成员 200", st == 200)
         pump_until(lambda: jobs_state()[lid3]["state"] == "done"
-                   and page.worker is None,
+                   and not page._api_workers,
                    timeout=300, what="S6 批次排空")
         check("S6 被取消者终态保持 canceled", jobs_state()[tid3]["state"] == "canceled")
         check("S6 被取消者无产物",
               not (dir_a / "tiny_c.cf.archive-crf30.mkv").exists())
         check("S6 被取消者无分片", not parts_dir(tiny_c, CodecSettings()).exists())
         check("S6 批内其余照常完成", jobs_state()[lid3]["state"] == "done")
+
+        page.api_parallel.button(2).click()
+        check("双路：health 公布并行数", call("GET", "/health")[1]["parallel"] == 2)
+        twin_a, twin_b = dir_a / "twin.mkv", dir_b / "twin.mkv"
+        make_src(twin_a, 72, w=640, h=360)
+        make_src(twin_b, 72, w=640, h=360)
+        _, first = call("POST", "/jobs", {"files": [str(twin_a)]})
+        _, second = call("POST", "/jobs", {"files": [str(twin_b)]})
+        twin_ids = [first["jobs"][0]["id"], second["jobs"][0]["id"]]
+        pump_until(lambda: sum(w._proc is not None for w in page._api_workers) == 2,
+                   timeout=30, what="双路两个独立编码进程同时运行")
+        check("双路：两个任务同时 running", call("GET", "/health")[1]["running"] == 2)
+        by_slot = {slot: worker for worker, slot in page._api_progress_slots.items()}
+        by_slot[0].taskProgress.emit("twin.mkv", 12, 72)
+        by_slot[1].taskProgress.emit("twin.mkv", 36, 72)
+        check("双路：两条进度独立显示",
+              not page.api_progress_panel.isHidden() and page.bar.isHidden()
+              and [bar.value() for _, bar in page._api_progress_items] == [12, 36])
+        call("POST", "/queue/pause")
+        pump_until(lambda: not page._api_workers, timeout=30, what="双路暂停")
+        check("双路：暂停保留双方分片目录", all(parts_dir(p, CodecSettings()).exists()
+                                                        for p in (twin_a, twin_b)))
+        check("双路：暂停分别记账", all(jobs_state()[i]["state"] == "paused" for i in twin_ids))
+        _, resumed = call("POST", "/queue/resume")
+        resume_ids = [rec["id"] for rec in resumed["requeued"]]
+        check("双路：恢复关联两个旧任务", sorted(rec["resumes"] for rec in resumed["requeued"]) == twin_ids)
+        pump_until(lambda: call("GET", "/health")[1]["busy"] is False,
+                   timeout=180, what="双路恢复并完成验证")
+        check("双路：两个同名视频各自通过验证", all(jobs_state()[i]["state"] == "done" for i in resume_ids))
+        page.api_parallel.button(1).click()
+
+        # ---- S8 自定义输出目录 / 文件名模板（output_dir / name） ----
+        dup_a, dup_b = dir_a / "dup.mkv", dir_b / "dup.mkv"   # 同名源片、不同目录
+        make_src(dup_a, 2)
+        make_src(dup_b, 2)
+        out_a = td / "归档" / "多级"                            # 尚不存在：提交时创建
+        st, obj = call("POST", "/jobs", {"files": [str(dup_a), str(dup_b)],
+                                          "output_dir": str(out_a)})
+        check("S8 同名源片默认名进同一目录：202 + 1 入队 1 跳过",
+              st == 202 and len(obj.get("jobs", [])) == 1 and len(obj.get("skipped", [])) == 1)
+        check("S8 冲突者点名在队任务",
+              "输出路径冲突" in obj["skipped"][0]["reason"]
+              and f"任务 #{obj['jobs'][0]['id']}" in obj["skipped"][0]["reason"])
+        j_a = obj["jobs"][0]["id"]
+        target_a = out_a / "dup.cf.archive-crf30.mkv"
+        check("S8 提交即知成品路径（output / output_dir / name 字段）",
+              obj["jobs"][0]["output"] == str(target_a)
+              and obj["jobs"][0]["output_dir"] == str(out_a)
+              and obj["jobs"][0]["name"] == "{name}.cf.archive-crf{crf}")
+        check("S8 输出目录提交时创建", out_a.is_dir())
+        st, obj = call("POST", "/jobs", {"files": [str(dup_b)], "output_dir": str(out_a),
+                                          "name": "{parent} - {name}"})
+        j_b = obj["jobs"][0]["id"]
+        check("S8 模板带 {parent} 后化解冲突",
+              st == 202 and not obj["skipped"]
+              and obj["jobs"][0]["output"] == str(out_a / "dirB - dup.mkv")
+              and obj["jobs"][0]["name"] == "{parent} - {name}")
+        pump_until(lambda: jobs_state()[j_a]["state"] == "done"
+                   and jobs_state()[j_b]["state"] == "done", timeout=120,
+                   what="S8 两个任务完成")
+        check("S8 成品落在自定义目录、文件名按模板",
+              target_a.exists() and (out_a / "dirB - dup.mkv").exists())
+        check("S8 源片目录没有产物",
+              not (dir_a / "dup.cf.archive-crf30.mkv").exists()
+              and not (dir_b / "dup.cf.archive-crf30.mkv").exists())
+        check("S8 done 的 message = 成品文件名", jobs_state()[j_b]["message"] == "dirB - dup.mkv")
+        st, obj = call("POST", "/jobs", {"files": [str(dup_b)], "output_dir": str(out_a),
+                                          "name": "{parent} - {name}"})
+        check("S8 幂等仍成立：同源同设置重提交 → skipped 输出已存在",
+              st == 202 and not obj["jobs"]
+              and obj["skipped"][0]["reason"].startswith("输出已存在"))
+
+        same_src = dir_a / "same.mkv"
+        make_src(same_src, 2)
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "name": "{name}",
+                                          "output_dir": str(dir_a)})
+        check("S8 成品 = 源片 → skipped（归档不覆盖源片）",
+              st == 202 and not obj["jobs"]
+              and "输出路径与源文件相同" in obj["skipped"][0]["reason"] and same_src.exists())
+        (td / "blocker").write_bytes(b"")
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)],
+                                          "output_dir": str(td / "blocker" / "sub")})
+        check("S8 输出目录不可用（祖先是文件）→ 整单 400，点名那个文件",
+              st == 400 and "输出目录不可用" in obj.get("error", "")
+              and "blocker" in obj.get("error", ""))
+        lazy = td / "lazy_out"
+        st, obj = call("POST", "/jobs", {"files": [str(td / "nope.mkv")],
+                                          "output_dir": str(lazy)})
+        check("S8 整单都被跳过 → 不建输出目录",
+              st == 202 and obj["skipped"] and not lazy.exists())
+        lazy2 = td / "lazy_out2"
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "output_dir": str(lazy2),
+                                          "name": "x" * 300})
+        check("S8 整单都在落盘预检被跳过 → 同样不建输出目录",
+              st == 202 and obj["skipped"] and "255" in obj["skipped"][0]["reason"]
+              and not lazy2.exists())
+        import os as _os
+        real_scandir = _os.scandir
+
+        def dead_scandir(_p):                 # 不可达的网络路径：3.13 对这种错误码是抛而不是返回 False
+            raise OSError(64, "指定的网络名不再可用")
+
+        _os.scandir = dead_scandir
+        try:
+            st, obj = call("POST", "/jobs", {"files": [str(same_src)],
+                                              "output_dir": r"\\192.0.2.1\share\out"})
+        finally:
+            _os.scandir = real_scandir
+        check("S8 不可达的输出目录 → 400 人话（不是 500，也不逐文件等超时）",
+              st == 400 and "输出目录无法访问" in obj.get("error", ""))
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "name": "{nam}"})
+        check("S8 模板非法 400", st == 400 and "name 不合法" in obj["error"])
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "output_dir": "relative/out"})
+        check("S8 相对 output_dir 400", st == 400 and "绝对路径" in obj["error"])
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "name": 3})
+        check("S8 name 非字符串 400", st == 400)
+        st, obj = call("POST", "/jobs", {"files": [str(same_src)], "outputdir": str(out_a)})
+        check("S8 字段名写错 400（不静默忽略）", st == 400 and "未知字段" in obj["error"])
+
+        out_e = td / "OutE"                       # 跨请求：撞上正在跑的任务
+        st, obj = call("POST", "/jobs", {"files": [str(long_a)], "output_dir": str(out_e),
+                                          "name": "same"})
+        eid = obj["jobs"][0]["id"]
+        pump_until(lambda: jobs_state()[eid]["state"] == "running"
+                   and any(w._proc is not None for w in page._api_workers),
+                   timeout=60, what="S8 long_a（自定义输出）进入编码")
+        st, obj = call("POST", "/jobs", {"files": [str(long_b)], "output_dir": str(out_e),
+                                          "name": "same"})
+        check("S8 与在队任务撞路径 → skipped 点名任务号",
+              st == 202 and not obj["jobs"] and f"任务 #{eid}" in obj["skipped"][0]["reason"])
+        call("POST", f"/jobs/{eid}/cancel")
+        pump_until(lambda: jobs_state()[eid]["state"] == "canceled" and not page._api_workers,
+                   timeout=60, what="S8 取消落定")
+        check("S8 取消后无成品无分片",
+              not (out_e / "same.mkv").exists() and not parts_dir(long_a, CodecSettings()).exists())
+
+        out_f = td / "OutF"                       # 暂停 → 恢复：输出设置原样带过去
+        st, obj = call("POST", "/jobs", {"files": [str(long_a)], "output_dir": str(out_f),
+                                          "name": "{parent} - {name}"})
+        fid = obj["jobs"][0]["id"]
+        pump_until(lambda: jobs_state()[fid]["state"] == "running"
+                   and any(w._proc is not None for w in page._api_workers),
+                   timeout=60, what="S8 long_a（自定义输出）再次进入编码")
+        call("POST", "/queue/pause")
+        pump_until(lambda: jobs_state()[fid]["state"] == "paused" and not page._api_workers,
+                   timeout=30, what="S8 暂停落定")
+        st, obj = call("POST", "/queue/resume")
+        new_f = obj["requeued"][0]["id"]
+        taken = call("GET", f"/jobs/{new_f}")[1]
+        check("S8 恢复：接管任务沿用原输出设置与成品路径",
+              obj["requeued"][0]["resumes"] == fid and taken["output"] == str(out_f / "dirA - long.mkv")
+              and taken["name"] == "{parent} - {name}" and taken["output_dir"] == str(out_f))
+        call("POST", f"/jobs/{new_f}/cancel")
+        pump_until(lambda: jobs_state()[new_f]["state"] == "canceled" and not page._api_workers,
+                   timeout=60, what="S8 接管任务取消落定")
+        pump_until(lambda: call("GET", "/health")[1]["busy"] is False, timeout=30,
+                   what="S8 队列排空")
 
         # ---- S7 托盘退出悬挂（Reviewer H2）：引擎空闲+排队组冻结时 halt 必达 ----
         st, obj = call("POST", "/queue/pause")     # 空闲时冻结引擎
@@ -265,7 +421,7 @@ def main() -> int:
         st, obj = call("POST", "/jobs", {"files": [str(tiny_d)]})
         did = obj["jobs"][0]["id"]
         pump_until(lambda: jobs_state()[did]["state"] == "queued"
-                   and page.worker is None and page._api_groups,
+                   and not page._api_workers and page._api_groups,
                    timeout=30, what="S7 冻结排队落定")
         st, obj = call("GET", "/health")
         check("S7 busy=True（托盘会走 halt 分支）", obj.get("busy") is True)
@@ -280,8 +436,8 @@ def main() -> int:
         page.allDone.disconnect()
 
         # ---- 收尾 ----
-        if page.worker is not None:
-            pump_until(lambda: page.worker is None, timeout=60, what="收尾 worker 退出")
+        if bool(page._api_workers):
+            pump_until(lambda: not page._api_workers, timeout=60, what="收尾 worker 退出")
         page.api_server.stop()
         page.api_server = None
 

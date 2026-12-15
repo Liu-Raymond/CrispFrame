@@ -120,6 +120,18 @@ def sub_codec_for(container: str) -> str:
     return VIDEO_CONTAINERS.get(container, {"subs": "drop"})["subs"]
 
 
+_CONTAINER_BY_EXT = {spec["ext"]: key for key, spec in VIDEO_CONTAINERS.items()}
+
+
+def container_key_for(name_or_ext: str) -> str | None:
+    """容器键或扩展名（带点 / 不带点，不分大小写）→ 容器键；都不认识返回 None。
+    CLI --container 与 -o 的扩展名、容器键互通（`mp4` / `.mp4` 同义）。"""
+    s = name_or_ext.lower()
+    if s in VIDEO_CONTAINERS:
+        return s
+    return _CONTAINER_BY_EXT.get(s if s.startswith(".") else "." + s)
+
+
 # 存档输出像素格式映射：源 pix_fmt → (位深, 输出 pix_fmt)。
 # 严格元数据一致只保证表内格式；4:2:2/4:4:4/yuvj 等源不在表内，
 # 由调用方预检拒绝（编码后验证必不一致，提前失败避免空转）。

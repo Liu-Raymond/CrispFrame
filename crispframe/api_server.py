@@ -1,18 +1,20 @@
 """本机 REST API：让其他项目批量驱动 CrispFrame 存档压缩（2026-12-01）。
 
 设计定版：
-- 仅绑定 127.0.0.1（本机自动化，不对局域网暴露）；由 GUI 存档页开关承载，
-  API 任务与手动任务共用同一执行引擎（ArchiveWorker 串行，CPU 天然互斥）
+- 仅绑定 127.0.0.1（本机自动化，不对局域网暴露）；由 GUI 存档页开关承载。
+  API 使用存档页设置的并发路数，手动批次与 API Worker 互斥。
 - 本模块 Qt-free：不 import PySide6。GET 由 HTTP 线程直读线程安全的
   JobRegistry；写操作（提交/取消/暂停/恢复）经调用方注入的回调阻塞转发到
   GUI 线程（回调内部用 Qt 队列信号 + 结果队列交接，见 archive_page._ApiBridge）
-- 存档语义与手动一致：输出落源片目录 *.cf.archive-crfN.ext、三项验证、
-  未过验证删产物；重提交同一源片 = 分片断点续跑；成品已存在 → skipped
+- 存档语义与手动一致：输出默认落源片目录 *.cf.archive-crfN.ext（可用
+  output_dir / name 自定义目录与文件名模板，解析在 crispframe.output）、三项
+  验证、未过验证成品保留；重提交同一源片 = 分片断点续跑；成品已存在 → skipped
 
 端点（JSON；错误体 {"error": str}）：
   GET  /                     端点自述
   GET  /health               服务/版本/队列状态
-  POST /jobs                 提交批量 {"files":[...], "crf"?, "container"?}
+  POST /jobs                 提交批量 {"files":[...], "crf"?, "container"?,
+                                        "output_dir"?, "name"?}
                              → 202 {"group_id", "jobs":[...], "skipped":[{path,reason}]}
   GET  /jobs                 全部任务（本会话）
   GET  /jobs/{id}            单任务详情
@@ -29,6 +31,7 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
+from .output import DEFAULT_NAME, OutputError, normalize_dir, validate_template
 
 MAX_BATCH = 256          # 单次提交文件数上限
 MAX_BODY = 4 * 1024 * 1024
@@ -45,6 +48,9 @@ class JobRecord:
     group_id: int
     crf: int
     container: str
+    output_dir: str = ""         # 输出目录（绝对路径）；"" = 源片所在目录
+    name: str = DEFAULT_NAME     # 成品文件名模板（crispframe.output）
+    output: str = ""             # 解析好的成品绝对路径（提交时定下，恢复/续跑沿用）
     state: str = "queued"       # queued/running/done/failed/skipped/canceled/paused
     message: str = ""           # 终态原因 / 输出名（done）
     done_s: float = 0.0
@@ -63,11 +69,13 @@ class JobRegistry:
         self._jobs: dict[int, JobRecord] = {}
         self._next_id = 1
 
-    def create(self, path: str, group_id: int, crf: int, container: str) -> int:
+    def create(self, path: str, group_id: int, crf: int, container: str,
+               output_dir: str = "", name: str = DEFAULT_NAME, output: str = "") -> int:
         with self._lock:
             jid = self._next_id
             self._next_id += 1
-            self._jobs[jid] = JobRecord(jid, path, group_id, crf, container)
+            self._jobs[jid] = JobRecord(jid, path, group_id, crf, container,
+                                        output_dir, name, output)
             return jid
 
     def _with(self, job_id: int, fn):        # 内部：持锁改动单条
@@ -111,6 +119,13 @@ class JobRegistry:
         with self._lock:
             return {r.path for r in self._jobs.values() if r.state in ACTIVE_STATES}
 
+    def active_outputs(self) -> list[tuple[int, str]]:
+        """未终态任务的 (id, 成品路径)——输出目录自定义后，不同源片可能撞同一路径，
+        提交预检据此拒绝冲突（键控见 archive_page._claimed_outputs）。"""
+        with self._lock:
+            return [(r.id, r.output) for r in self._jobs.values()
+                    if r.state in ACTIVE_STATES and r.output]
+
     def paused_records(self) -> list[JobRecord]:
         with self._lock:
             return [JobRecord(**asdict(r)) for r in self._jobs.values()
@@ -134,7 +149,7 @@ class ApiServer:
 
     def __init__(self, port: int, registry: JobRegistry, *,
                 submit_cb, cancel_cb, pause_cb, resume_cb,
-                version: str = __version__):
+                version: str = __version__, parallel_cb=None):
         self.request_port = port
         self.registry = registry
         self._submit_cb = submit_cb
@@ -142,6 +157,7 @@ class ApiServer:
         self._pause_cb = pause_cb
         self._resume_cb = resume_cb
         self.version = version
+        self._parallel_cb = parallel_cb
         self._srv: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -224,6 +240,7 @@ class ApiServer:
                         self._json(200, {
                             "ok": True, "service": "crispframe-api",
                             "version": server.version,
+                            "parallel": server._parallel_cb() if server._parallel_cb else 1,
                             "busy": any(j["state"] in ACTIVE_STATES for j in jobs),
                             "queued": sum(j["state"] == "queued" for j in jobs),
                             "running": sum(j["state"] == "running" for j in jobs),
@@ -276,8 +293,8 @@ _INDEX = {
     "service": "crispframe-api",
     "version": __version__,
     "endpoints": [
-        "GET  /health",
-        "POST /jobs            {files:[...], crf?, container?}",
+        "GET /health",
+        "POST /jobs            {files:[...], crf?, container?, output_dir?, name?}",
         "GET  /jobs",
         "GET  /jobs/{id}",
         "POST /jobs/{id}/cancel",
@@ -300,7 +317,16 @@ def _valid_containers() -> set[str]:
     return _containers_cache
 
 
+_SUBMIT_FIELDS = {"files", "crf", "container", "output_dir", "name"}
+
+
 def _validate_submit(payload: dict) -> None:
+    # 未知字段直接 400：output_dir / name 写错字段名若被静默忽略，成品会落到
+    # 源片目录而不是调用方要的地方——宁可当场报错
+    extra = sorted(set(payload) - _SUBMIT_FIELDS)
+    if extra:
+        raise ApiError(400, f"未知字段：{'、'.join(extra)}"
+                             f"（支持：{'、'.join(sorted(_SUBMIT_FIELDS))}）")
     files = payload.get("files")
     if not isinstance(files, list) or not files:
         raise ApiError(400, 'files 必须是非空字符串数组，如 {"files": ["D:/a.mkv"]}')
@@ -317,3 +343,21 @@ def _validate_submit(payload: dict) -> None:
     if container is not None:
         if not isinstance(container, str) or container not in _valid_containers():
             raise ApiError(400, f"container 不支持（可用：{sorted(_valid_containers())}）")
+    # 输出设置：空串 = 默认（源片目录 / 默认名）。这里只查与具体源片无关的
+    # 部分（模板语法 / 目录绝对且合法）；逐文件的渲染、冲突、建目录在 GUI 侧
+    name = payload.get("name")
+    if name:
+        if not isinstance(name, str):
+            raise ApiError(400, f"name 必须是字符串（文件名模板），收到 {name!r}")
+        try:
+            validate_template(name)
+        except OutputError as e:
+            raise ApiError(400, f"name 不合法：{e}") from None
+    output_dir = payload.get("output_dir")
+    if output_dir:
+        if not isinstance(output_dir, str):
+            raise ApiError(400, f"output_dir 必须是字符串（绝对路径），收到 {output_dir!r}")
+        try:
+            normalize_dir(output_dir)
+        except OutputError as e:
+            raise ApiError(400, f"output_dir 不合法：{e}") from None

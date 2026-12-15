@@ -3,6 +3,8 @@
 分片目录 = {源同目录}/{stem}.cf.parts-crf{N}-{container}/：
   part{N:04d}.{ext}  每段成品（crf30 段长约 600s，段长常量 SEG_SECS）
   manifest.json      任务指纹（源/设置），续跑时校验；段进度记录
+分片只取决于源片与编码参数，恒落源片目录——成品可以写到别处（out_path 由
+调用方按输出设置解析，见 output.py），改了输出目录/文件名不影响断点续跑。
 合并 = concat 流拷贝 + 从源片回挂章节/全局元数据；验证只对合并成品做
 （全量解码才是真保证）。任何失败/放弃 → 成品与分片目录一起删（沿用存档
 失败生命周期）；暂停 → 保留分片，重开软件加入同一源片自动续跑。
@@ -10,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -17,6 +20,7 @@ from pathlib import Path
 
 from .codec import CodecSettings, build_encode_config_kwargs, is_svt_8k_error, svtav1_fix_preset
 from .ffutils import VideoInfo, ffmpeg, probe, SUBPROC_FLAGS
+from .output import OutputError, ensure_output_dir, path_key, same_file
 from .pipeline import (EncodeConfig, PassthroughCanceled, SilentTermination,
                        run_passthrough)
 
@@ -96,6 +100,14 @@ def run_segmented(
     # 统一绝对路径：concat 列表条目相对列表文件解析，混用相对路径会双拼
     src = Path(src).resolve()
     out_path = Path(out_path).resolve()
+    # 最后防线（GUI/API/CLI 入口已各自预检）：成品落点就是源片时，下面的失败清理
+    # 与合并 `-y` 都会动到源片——此时什么都还没写，直接抛出、绝不进清理路径
+    if same_file(src, out_path):
+        raise OutputError(f"输出路径与源文件相同（归档不能覆盖源片）：{out_path}")
+    pd = parts_dir(src, cs)
+    if path_key(out_path).startswith(path_key(pd) + os.sep):
+        # 合并成功后分片目录会被整个清掉——成品放进去（含再嵌套子目录）等于白编
+        raise OutputError(f"成品不能放在本源片的分片目录里：{out_path}")
     seg_t0_all = [time.perf_counter()]   # 整片编码墙钟（实时 fps 分母；续跑=本会话口径）
 
     # ---- 8K 级 preset 主动上调（与单文件路径同款） ----
@@ -106,7 +118,6 @@ def run_segmented(
 
     total_dur = info.duration
     n_segments = max(1, -(-int(total_dur * 10) // int(seg_secs * 10)))  # 向上取整
-    pd = parts_dir(src, cs)
     fp = fingerprint(src, cs, info)
 
     # ---- 续跑判定 ----
@@ -213,13 +224,24 @@ def run_segmented(
 
     # ---- 合并（流拷贝 + 章节/全局元数据从源回挂） ----
     log("合并分段（流拷贝，秒级）…")
+    # 合并前再核一次源片保护：编码的这几小时里，输出目录可能被换成指回源片目录
+    # 的联接点。这里绝不能走 _cleanup（它会 unlink 成品路径 = 源片）；分片留着——
+    # 改好输出位置重跑同一命令，只需补合并，不用重编
+    if same_file(src, out_path):
+        raise OutputError(f"输出路径与源文件相同（归档不能覆盖源片）：{out_path}")
+    try:
+        ensure_output_dir(out_path)   # 自定义输出目录可能中途被移走：合并前补建
+    except OutputError as e:
+        _cleanup(pd, out_path)
+        log(f"[错误] {e}")
+        return "fail"
     list_path = pd / "parts.txt"
-    # concat 条目相对列表文件所在目录解析 → 裸文件名最稳（与 parts.txt 同目录）
+    # 让 FFmpeg 从分片目录打开相对列表，避免 concat 把绝对路径中的 # 当作 URL 片段。
     list_path.write_text(
         "\n".join(f"file 'part{i:04d}{cs.ext()}'" for i in range(n_segments))
         + "\n", encoding="utf-8")
     cmd = [ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-           "-f", "concat", "-safe", "0", "-i", str(list_path), "-i", str(src),
+           "-f", "concat", "-safe", "0", "-i", list_path.name, "-i", str(src),
            "-map", "0", "-c", "copy", "-map_metadata", "1", "-map_chapters", "1",
            # 每段边界的音频包量化（copy 下 ~21-35ms/包）在 concat 处线性累积，
            # 20 段实测 +0.7s → 严格验证(0.5s)必失败。钳制到源时长：
@@ -228,7 +250,7 @@ def run_segmented(
     if out_path.suffix.lower() in (".mp4", ".mov", ".m4v", ".f4v", ".3gp"):
         cmd += ["-movflags", "+faststart"]
     cmd.append(str(out_path))
-    r = subprocess.run(cmd, capture_output=True, text=True,
+    r = subprocess.run(cmd, cwd=pd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", **SUBPROC_FLAGS)
     if r.returncode != 0:
         out_path.unlink(missing_ok=True)

@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -144,6 +145,15 @@ def main() -> int:
     check("场景5 严格验证通过（漂移被 -t 钳制）", vr.ok)
 
     # 清理
+    with tempfile.TemporaryDirectory(prefix="archive # ", dir=SRC.parent) as directory:
+        source_with_hash = Path(directory) / "# sample.mp4"
+        target_with_hash = source_with_hash.with_suffix(".mkv")
+        shutil.copyfile(SRC, source_with_hash)
+        result = run_segmented(probe(source_with_hash), source_with_hash, target_with_hash,
+                               make_cs(), seg_secs=SEG)
+        check("含 # 的原片及目录可合并并通过验证",
+              result == "ok" and verify_output(target_with_hash, source_with_hash, strict_metadata=True).ok)
+
     SRC.unlink(missing_ok=True)
     OUT.unlink(missing_ok=True)
     shutil.rmtree(pd, ignore_errors=True)

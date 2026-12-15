@@ -19,41 +19,6 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QMenu, QMessageBox,
 
 APP_TITLE = "CrispFrame — 视频归档压缩"
 
-DARK_QSS = """
-QWidget { background:#1e1f22; color:#d7d8db; font-size:13px; }
-QListWidget, QTextEdit { background:#17181a; border:1px solid #2b2d31; border-radius:6px; }
-QPushButton { background:#2f3136; border:1px solid #3f4147; border-radius:6px;
-              padding:6px 12px; }
-QPushButton:hover { background:#3a3c42; }
-QPushButton:disabled { color:#6a6c72; }
-QPushButton:checked { background:#2563eb; border-color:#3b82f6; color:#ffffff; }
-QPushButton:checked:hover { background:#1d4fd7; }
-QPushButton#startBtn { background:#3b82f6; border:none; font-weight:bold; padding:10px; }
-QPushButton#startBtn:hover { background:#2f6fe0; }
-QPushButton#startBtn:disabled { background:#2a3a55; color:#7d8ba1; }
-QPushButton#stopBtn  { background:#8b3a3a; border:none; padding:10px; }
-QPushButton#dropZone { background:#232428; border:2px dashed #3f4147; border-radius:10px; }
-QPushButton#dropZone:hover { border-color:#3b82f6; background:#26282d; }
-QFrame#taskHeader { background:#232428; border:1px solid #2b2d31; border-radius:8px; }
-QFrame#moduleRow  { background:#232428; border:1px solid #2b2d31; border-radius:8px; }
-QFrame#hintBar    { background:#4a3a15; border:1px solid #8a6d1a; border-radius:6px; }
-QGroupBox { border:1px solid #2b2d31; border-radius:8px; margin-top:12px;
-            padding-top:8px; font-weight:bold; }
-QGroupBox::title { subcontrol-origin: margin; left:10px; padding:0 4px; color:#9aa0a8; }
-QProgressBar { background:#17181a; border:1px solid #2b2d31; border-radius:6px;
-               text-align:center; height:20px; }
-QProgressBar::chunk { background:#3b82f6; border-radius:5px; }
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background:#17181a; border:1px solid #2b2d31;
-                                      border-radius:4px; padding:3px 6px; }
-QSlider::groove:horizontal { height:4px; background:#2b2d31; border-radius:2px; }
-QSlider::handle:horizontal { width:14px; margin:-6px 0; background:#3b82f6; border-radius:7px; }
-QTabWidget::pane { border:1px solid #2b2d31; border-radius:6px; }
-QTabBar::tab { background:#232428; padding:6px 16px; border-top-left-radius:6px;
-               border-top-right-radius:6px; }
-QTabBar::tab:selected { background:#2f3136; color:#fff; }
-"""
-
-
 def _excepthook(t, v, tb):
     """双击启动（无控制台）时把崩溃留档，否则错误无声消失。"""
     import traceback
@@ -186,12 +151,13 @@ def main():
     app_icon = Path(__file__).resolve().parent / "crispframe" / "appicon.ico"
     if app_icon.exists():
         app.setWindowIcon(QIcon(str(app_icon)))
-    app.setStyleSheet(DARK_QSS)
+    app.setStyle("Fusion")
     from archive_page import ArchivePage
     page = ArchivePage()
     win = TrayMainWindow(page)
     win.setWindowTitle(APP_TITLE)
-    win.resize(1120, 760)
+    available = app.primaryScreen().availableGeometry()
+    win.resize(min(1120, available.width()-40), min(760, available.height()-64))
     win.show()
     sys.exit(app.exec())
 
