@@ -134,6 +134,12 @@ for j in api("GET", "/jobs")[1]["jobs"]:
 
 （crf30/preset4；体积与内容强相关，以上为参考点。）
 
+## 构建 Glass 便携包
+
+在 Windows x64 上安装 Visual Studio 2022 Build Tools（C++ 和 Windows SDK），用项目虚拟环境安装 requirements.txt。把 ffmpeg.exe 和 ffprobe.exe 放到 build/ffmpeg_bundle/，也可使用系统已配置的工具。
+
+运行 `.\.venv\Scripts\python.exe make_dist.py`。脚本按当前 Python 版本缓存官方嵌入包，从源码和当前图标编译启动器，生成 `build/CrispFrame-Glass-<版本>-win64.zip` 并输出 SHA-256。解压后运行 `CrispFrame-Glass/CrispFrame.exe`。同版本重建请先移走原 ZIP。旧目录、运行日志和已有启动器不会作为打包输入。
+
 ## 目录结构
 
 ```

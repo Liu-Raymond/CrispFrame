@@ -1,6 +1,6 @@
 [project]
 name = "crispframe"
-version = "2.0.0"
+version = "2.1.0"
 description = "开源视频归档压缩工具：SVT-AV1 直编、容器全量化、三项完整性验证 —— 一键把视频压成可长期保存的档案"
 readme = "README.md"
 requires-python = ">=3.11"
