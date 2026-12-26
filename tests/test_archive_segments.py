@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from crispframe.archive_job import parts_dir, run_segmented
 from crispframe.codec import CodecSettings
-from crispframe.ffutils import ffmpeg, probe
+from crispframe.ffutils import ffmpeg, ffprobe, probe
 from crispframe.pipeline import PassthroughCanceled
 
 SRC = Path("tmp/segtest_src.mp4")
@@ -92,6 +92,21 @@ def main() -> int:
     check("场景2 只有段 1 完成", len(parts) == 1)
     check("场景2 manifest 在", (pd / "manifest.json").exists())
 
+    # 旧版坏尾段可能只短一帧，不能依赖“时长误差小于 1 秒”判断能否复用。
+    # 用旧 manifest 和一个尾段占位测试迁移：首段应继续复用，尾段须在下次暂停前清掉。
+    old_manifest = json.loads((pd / "manifest.json").read_text(encoding="utf-8"))
+    old_manifest.pop("tail_rev", None)
+    (pd / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
+    old_tail = pd / "part0002.mkv"
+    old_tail.write_bytes(b"obsolete")
+    first_part = pd / "part0000.mkv"
+    first_time = first_part.stat().st_mtime_ns
+    r = run_segmented(info, SRC, OUT, cs, seg_secs=SEG, pause_check=lambda: True)
+    upgraded = json.loads((pd / "manifest.json").read_text(encoding="utf-8"))
+    check("旧断点只淘汰末段，再次暂停也不会把旧尾段当新版",
+          r == "pause" and not old_tail.exists() and first_part.stat().st_mtime_ns == first_time
+          and upgraded.get("tail_rev", 0) > 0)
+
     # 续跑（无暂停）
     r = run_segmented(info, SRC, OUT, cs, seg_secs=SEG,
                       log_cb=lambda m: print("   ", m))
@@ -143,6 +158,28 @@ def main() -> int:
     for line in vr.lines + vr.failures:
         print("   ", line)
     check("场景5 严格验证通过（漂移被 -t 钳制）", vr.ok)
+
+    # 段边界严丝合缝（2026-12-22）：concat 默认拿分片容器 Duration 累加偏移，而带音轨
+    # 预滚（CodecDelay）的分片 Duration 把预滚多算了一遍——每个边界画面/声音各空出预滚
+    # 那么长（常见 AAC ~23ms）并逐段累积，旧注释把它归因成"音频包量化"。分片清单写明
+    # 每段名义时长后偏移精确
+    def max_gap(spec: str) -> float:
+        out = subprocess.run(
+            [ffprobe(), "-v", "error", "-select_streams", spec, "-show_entries",
+             "packet=pts_time,duration_time", "-of", "csv=p=0", str(OUT)],
+            capture_output=True, text=True).stdout
+        rows = []
+        for line in out.splitlines():
+            pts, _, dur = line.partition(",")
+            try:
+                rows.append((float(pts), float(dur) if dur.strip() else 0.0))
+            except ValueError:
+                pass
+        return max((b[0] - (a[0] + a[1]) for a, b in zip(rows, rows[1:])), default=0.0)
+
+    gap_v, gap_a = max_gap("v:0"), max_gap("a:0")
+    check(f"场景5 段边界无空洞（视频最大间隙 {gap_v * 1000:.1f}ms / 音频 {gap_a * 1000:.1f}ms，"
+          f"修前每个边界 ~23ms ×13）", gap_v <= 0.003 and gap_a <= 0.003)
 
     # 清理
     with tempfile.TemporaryDirectory(prefix="archive # ", dir=SRC.parent) as directory:

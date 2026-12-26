@@ -41,12 +41,18 @@ check("阈值下界附近不升档（19.9M）",
 svt_line = "Svt[error]: 8k+ resolution support is limited to M5 and faster presets."
 ffmpeg_line = ("[libsvtav1 @ 000002c7343950c0] Error setting encoder parameters: "
                "bad parameter (0x80001005)")
-user_log = ("直通编码失败:\n[libsvtav1 @ 000002c7343950c0] Error setting encoder "
-            "parameters: bad parameter (0x80001005)\n[vost#0:0/libsvtav1 @ ...] "
+user_log = ("直通编码失败:\n" + svt_line + "\n" + ffmpeg_line +
+            "\n[vost#0:0/libsvtav1 @ ...] "
             "Error while opening encoder - maybe incorrect parameters")
+# 2026-12-22 用户实证：带封面图的 MP4 存档失败——封面图轨帧率 90000/1 被 SVT 拒绝。
+# ffmpeg 包装行与 8K 案例一字不差，只有 Svt[error] 行不同；旧标志据此误判成
+# 8K、白升 preset5 重试一次
+fps_log = user_log.replace(svt_line, "Svt[error]: The maximum allowed frame rate is 240 fps")
 check("SVT 原生错误行匹配", is_svt_8k_error(svt_line))
-check("ffmpeg 包装层 libsvtav1+bad parameter 匹配", is_svt_8k_error(ffmpeg_line))
-check("用户日志全文匹配", is_svt_8k_error(user_log))
+check("8K 失败全文匹配（带 SVT 专属行）", is_svt_8k_error(user_log))
+check("帧率超限失败不误判为 8K（包装行相同、SVT 行不同）", not is_svt_8k_error(fps_log))
+check("只有 ffmpeg 包装层 bad parameter 不判 8K（对 SVT 所有参数拒绝一字不差）",
+      not is_svt_8k_error(ffmpeg_line))
 check("无视频轨类错误不误判", not is_svt_8k_error(
     "无法读取视频流：文件可能没有视频轨"))
 check("其他编码错误不误判（x264 空间不足）", not is_svt_8k_error(

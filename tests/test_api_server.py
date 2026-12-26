@@ -153,8 +153,10 @@ def main() -> int:
         j_a = next(j for j in st.values() if j["path"] == str(movie_a))
         j_b = next(j for j in st.values() if j["path"] == str(movie_b))
         j_c = next(j for j in st.values() if j["path"] == str(corrupt))
-        check("S2 dirA 完成", j_a["state"] == "done" and j_a["total_s"] > 0)
-        check("S2 dirB 完成（同 stem 双目录，路径键控）", j_b["state"] == "done")
+        check("S2 dirA 完成", j_a["state"] == "done"
+              and j_a["total_s"] > 0 and j_a["done_s"] == j_a["total_s"])
+        check("S2 dirB 完成（同 stem 双目录，路径键控）", j_b["state"] == "done"
+              and j_b["total_s"] > 0 and j_b["done_s"] == j_b["total_s"])
         check("S2 损坏文件失败", j_c["state"] == "failed")
         check("S2 dirA 产物落盘",
               (dir_a / "movie.cf.archive-crf30.mkv").exists())

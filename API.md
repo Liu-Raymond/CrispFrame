@@ -49,8 +49,8 @@ queued ──▶ running ──▶ done      （编码+验证全部通过，产�
 | `output` | str | **成品的绝对路径**（提交时按 `output_dir` + `name` + 容器扩展名解析定下；恢复/续跑的任务沿用） |
 | `state` | str | `queued / running / done / failed / skipped / canceled / paused` |
 | `message` | str | 终态原因；`done` 时为产物文件名 |
-| `done_s` / `total_s` | float | 进度（秒，编码与验证统一口径） |
-| `fps` | float | 编码实时帧率（整片口径，约 2s 更新一次） |
+| `done_s` / `total_s` | float | 当前阶段进度（秒；不可测阶段为 0/0；成功终态两者都为源片实测时长） |
+| `fps` | float | 当前分段短时编码帧率（约 2s 更新；非编码阶段为 0） |
 
 ### 存档语义（与手动操作完全一致）
 
@@ -70,7 +70,7 @@ queued ──▶ running ──▶ done      （编码+验证全部通过，产�
 - 分片始终落在源片目录，与输出位置无关：改了 `output_dir` / `name` 之后重新提交，
   之前暂停保留的分片照样续跑
 - 全流保留（多音轨/字幕/章节/元数据），位深/色彩/时基跟随源片
-- 编码完成后自动三项验证（体积 / 元数据 / 全片逐帧解码查错）；
+- 编码完成后自动三项验证（体积 / 元数据 / 主画面与全部音轨完整解码查错）；
   未通过验证则**成品保留在磁盘**（源片保留），任务记为 `failed`——请人工复检
   （CLI `--verify-only`）后再处置；重新提交同源片会因成品已存在被 skipped
 - **断点续跑**：长片按 600s 分段，进度落盘；任务被暂停/中断后，**重新提交
@@ -146,8 +146,8 @@ queued ──▶ running ──▶ done      （编码+验证全部通过，产�
 
 | container | 扩展名 | 备注 |
 |---|---|---|
-| `matroska` | .mkv | 推荐·全兼容，字幕/多音轨/章节原样保留 |
-| `mp4` | .mp4 | 字幕转 mov_text |
+| `matroska` | .mkv | 推荐·全兼容，字幕/多音轨/章节原样保留（MP4 的 tx3g 字幕自动转 srt）；封面图存为 Matroska 封面附件 |
+| `mp4` | .mp4 | 字幕转 mov_text（位图字幕转不了，开工前报错） |
 | `avi` / `flv` / `mpegts` / `asf` / `nut` / `wtv` | — | 各有容器限制，详见 README |
 
 错误：`400` schema 不合法（body 非法 JSON / 未知字段 / files 空 / 超 256 个 / crf 非法 /

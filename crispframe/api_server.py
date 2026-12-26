@@ -98,12 +98,16 @@ class JobRegistry:
         with self._lock:
             self._with(job_id, lambda r: setattr(r, "fps", float(fps)))
 
-    def finish(self, job_id: int, state: str, message: str = ""):
+    def finish(self, job_id: int, state: str, message: str = "", *,
+               completed_s: float | None = None):
         assert state in TERMINAL_STATES | {"paused"}
         with self._lock:
             def _f(r: JobRecord):
                 r.state = state
                 r.message = message
+                if state == "done" and completed_s is not None and completed_s > 0:
+                    r.done_s = r.total_s = float(completed_s)
+                    r.fps = 0.0
             self._with(job_id, _f)
 
     def get(self, job_id: int) -> JobRecord | None:

@@ -170,6 +170,14 @@ def main() -> int:
                       r.ok and not r.decode_errors and bool(progress)
                       and max(progress) >= r.duration - 0.1))
 
+        # 少一帧的片子仍然可解码，时长也在 0.5s 容差内，必须单独检出。
+        one_short = _transcode(ntsc_mp4, d / "one_short.mkv", "-vf", "select=gt(n\\,0)",
+                               "-fps_mode", "passthrough", "-c:v", "libx264",
+                               "-preset", "ultrafast", "-c:a", "copy")
+        missing = verify_output(one_short, ntsc_mp4, strict_metadata=True)
+        cases.append(("少一帧不能报告归档成功",
+                      not missing.ok and any("帧数不一致" in f for f in missing.failures)))
+
     failed = [name for name, ok in cases if not ok]
     for name, ok in cases:
         print(f"  {'✓' if ok else '✗'} {name}")

@@ -32,6 +32,7 @@ from .output import (DEFAULT_NAME, OutputError, OutputSpec, check_output_dir,
                      ensure_output_dir, guard_source, plan_output)
 from .pipeline import PassthroughCanceled
 from .archive_job import parts_dir, run_segmented
+from .stage_log import StageLog
 from .verify import human_size, verify_output
 
 
@@ -209,7 +210,8 @@ def main(argv=None) -> int:
                 return 2
             src = args.input
         print(f"验证（体积/元数据/全量解码查错）: {target}")
-        vr = verify_output(target, src, strict_metadata=src is not None)
+        with StageLog(lambda m: print(m, flush=True)) as stages:
+            vr = verify_output(target, src, strict_metadata=src is not None, stage_callback=stages)
         for line in vr.lines:
             print("  " + line)
         for f in vr.failures:
@@ -306,15 +308,17 @@ def main(argv=None) -> int:
             print("没有未完成分片，直接开始")
     t0 = time.perf_counter()
     try:
-        result = run_segmented(
-            info, args.input, out_path, cs,
-            cancel_check=None,
-            pause_check=None,
-            progress_cb=lambda d, t: print(
-                f"\r编码进度 {d:.0f}/{t:.0f}s", end="", flush=True),
-            log_cb=lambda m: print(m, flush=True),
-            on_process=(lambda proc: affinity.apply(proc, affinity_ids))
-            if affinity_ids else None)
+        with StageLog(lambda m: print(m, flush=True)) as stages:
+            result = run_segmented(
+                info, args.input, out_path, cs,
+                cancel_check=None,
+                pause_check=None,
+                progress_cb=lambda d, t: print(
+                    f"\r编码进度 {d:.0f}/{t:.0f}s", end="", flush=True),
+                stage_callback=stages,
+                log_cb=lambda m: print(m, flush=True),
+                on_process=(lambda proc: affinity.apply(proc, affinity_ids))
+                if affinity_ids else None)
     except KeyboardInterrupt:
         run_log().info("Ctrl-C 暂停（分片保留）：%s", args.input)
         print("\n已暂停（分片保留）。继续存档：重新运行同一命令即可从断点续跑；"
@@ -351,7 +355,8 @@ def main(argv=None) -> int:
 
     if not args.no_verify:
         print("\n编码后验证（体积 / 元数据 / 全量解码查错）...")
-        vr = verify_output(out_path, args.input, strict_metadata=True)
+        with StageLog(lambda m: print(m, flush=True)) as stages:
+            vr = verify_output(out_path, args.input, strict_metadata=True, stage_callback=stages)
         for line in vr.lines:
             print("  " + line)
         for f in vr.failures:

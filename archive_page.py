@@ -17,6 +17,7 @@ import queue
 import shutil
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,10 +46,12 @@ from crispframe.output import (DEFAULT_NAME, NAME_PRESETS, DirListings, OutputEr
                                ensure_output_dir, is_custom, normalize_dir, path_key,
                                plan_output, resolve_output, same_file, validate_spec)
 from crispframe.pipeline import PassthroughCanceled
+from crispframe.stage_log import StageLog
 from crispframe.verify import human_size, probe_stream_meta, verify_output
 
 _CRF_NOTES = {25: "稳", 27: "稳", 30: "甜点", 32: "省"}
 _PLANNED_ROLE = Qt.UserRole + 1     # 列表项：本批开始时定下的成品路径（编码中冻结显示）
+_MAX_ACTIVE_PROBES = 2                  # 共用 I/O 额度（手动队列与 API 合计）
 _WARN_COLOR = "#e0a75a"
 _PREVIEW_COLOR = "#9aa0a8"
 
@@ -71,7 +74,8 @@ class ProbeWorker(QThread):
 
 class ArchiveWorker(QThread):
     taskProgress = Signal(str, int, int)   # 文件名, done, total（编码/验证统一为秒）
-    fpsTick = Signal(float)                # 整片实时帧率（2s 节流）
+    fpsTick = Signal(float)                # 当前编码速率；不含已续跑的分段
+    stageChanged = Signal(str, str, float) # 文件名、阶段、单调墙钟起点
     log = Signal(str)
     fileStarted = Signal(str)              # 全路径（API 任务簿按全路径记账）
     fileDone = Signal(str, bool, str)      # 源片全路径, 成功, 消息（全路径 = 列表键控）
@@ -235,15 +239,17 @@ class ArchiveWorker(QThread):
                       f"（分段直编，每段 {run_seg_secs()}s，全流保留，色彩/时基跟随源），"
                       f"完成后自动验证")
         t0 = time.perf_counter()
+        stages = StageLog(self.log.emit, lambda text, now: self.stageChanged.emit(src.name, text, now))
         try:
-            result = run_segmented(
-                info, src, out, cs,
-                cancel_check=lambda: self._cancel or self._cancel_path == src,
-                pause_check=lambda: self._pause,
-                progress_cb=lambda d, t: self.taskProgress.emit(src.name, int(d), int(t)),
-                fps_cb=lambda fps: self.fpsTick.emit(fps),
-                log_cb=self.log.emit,
-                on_process=self._on_proc)
+            with stages:
+                result = run_segmented(
+                    info, src, out, cs,
+                    cancel_check=lambda: self._cancel or self._cancel_path == src,
+                    pause_check=lambda: self._pause,
+                    progress_cb=lambda d, t: self.taskProgress.emit(src.name, int(d), int(t)),
+                    fps_cb=lambda fps: self.fpsTick.emit(fps),
+                    log_cb=self.log.emit,
+                    on_process=self._on_proc, stage_callback=stages)
         except PassthroughCanceled:
             self.log.emit(f"  {src.name}: 已放弃，分片与残件已删除")
             self.fileDone.emit(str(src), False, "已放弃")
@@ -295,10 +301,11 @@ class ArchiveWorker(QThread):
     def _verify(self, src: Path, out: Path) -> str:
         """返回 'pass' / 'fail' / 'cancel'。"""
         self.log.emit("  验证：体积 / 元数据 / 全量解码查错（约数分钟到半小时，可放弃）...")
-        vr = verify_output(
-            out, src, strict_metadata=True,
-            progress_callback=lambda dn, t: self.taskProgress.emit(src.name, dn, t),
-            cancel_check=lambda: self._cancel or self._cancel_path == src)
+        with StageLog(self.log.emit, lambda text, now: self.stageChanged.emit(src.name, text, now)) as stages:
+            vr = verify_output(
+                out, src, strict_metadata=True, stage_callback=stages,
+                progress_callback=lambda dn, t: self.taskProgress.emit(src.name, dn, t),
+                cancel_check=lambda: self._cancel or self._cancel_path == src)
         for line in vr.lines + vr.failures:
             self.log.emit("  " + line)
         if vr.canceled:
@@ -453,6 +460,20 @@ class _ElidedLabel(QLabel):
             super().setText(shown)
 
 
+@dataclass
+class _DisplayStage:
+    name: str
+    label: str
+    started: float
+    fps: float | None = None
+
+    def render(self, now):
+        secs = int(max(0, now - self.started))
+        elapsed = f"{secs // 3600}:{(secs // 60) % 60:02d}:{secs % 60:02d}" if secs >= 3600 else f"{secs // 60}:{secs % 60:02d}"
+        rate = f" · 当前 {self.fps:.1f} 帧/s" if self.fps is not None else ""
+        return f"{self.label} · {elapsed}{rate}"
+
+
 class ArchivePage(Canvas):
     """存档压缩页：拖入视频 + CRF 旋钮 + 暂停/放弃 + 逐核相关性 + 进度与验证日志。"""
 
@@ -465,7 +486,9 @@ class ArchivePage(Canvas):
         super().__init__(parent)
         self._items: list[tuple[Path, VideoInfo]] = []
         self._probing: set[Path] = set()
-        self._probe_workers: list[ProbeWorker] = []
+        self._probe_workers: list[ProbeWorker] = []  # 全部未退休的探测：运行中 + 等待启动
+        self._probe_backlog = deque()               # (worker, 手动列表代数 / API 为 None)
+        self._active_probes = 0
         self._gen = 0                  # 清空即换代：在途探测的回填按代丢弃
         self.worker: ArchiveWorker | None = None
         self._affinity_ids: list[int] | None = None   # None=不干预
@@ -496,6 +519,10 @@ class ArchivePage(Canvas):
         self._api_seq = 0
         self._api_workers: dict[ArchiveWorker, tuple[int, Path, Path]] = {}
         self._api_progress_slots: dict[ArchiveWorker, int] = {}
+        self._display_stages: dict[ArchiveWorker, _DisplayStage] = {}
+        self._stage_timer = QTimer(self)
+        self._stage_timer.setInterval(1000)
+        self._stage_timer.timeout.connect(self._refresh_stage_display)
         self._api_parallel = 1
         self._api_had_failure = False
         self._queue_paused = False                 # 引擎级暂停：冻结 API 队列调度
@@ -774,6 +801,7 @@ class ArchivePage(Canvas):
         dock.addWidget(self.progress)
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
+        self.log_box.document().setMaximumBlockCount(500)   # 仅限 UI；会话文件仍收全量日志
         self.log_box.setAccessibleName("运行日志")
         self.log_box.setPlaceholderText("任务开始后，这里会显示编码和验证记录。")
         self.log_box.setMinimumHeight(64)
@@ -942,11 +970,26 @@ class ArchivePage(Canvas):
             it.setData(Qt.UserRole, str(Path(p)))    # 键 = 源片路径；显示文本另算
             self.file_list.addItem(it)
             w = ProbeWorker([p])
-            self._probe_workers.append(w)
             w.probed.connect(lambda ps, info, err, g=gen: self._on_probed(ps, info, err, g))
-            w.finished.connect(self._on_probe_finished)
-            w.start()
+            self._queue_probe(w, gen)
         self._sync_output_preview()
+
+    def _queue_probe(self, worker, generation):
+        # 构造 QThread 不启动系统线程。等有名额才 start；两条入口共享额度。
+        self._probe_workers.append(worker)
+        self._probe_backlog.append((worker, generation))
+        worker.finished.connect(self._on_probe_finished)
+        self._dispatch_probes()
+
+    def _dispatch_probes(self):
+        while self._probe_backlog and self._active_probes < _MAX_ACTIVE_PROBES:
+            worker, gen = self._probe_backlog.popleft()
+            if self._api_stopping or (gen is not None and gen != self._gen):
+                self._probe_workers.remove(worker)
+                worker.deleteLater()  # 未 start，无须 wait；旧一代的回填也不该再发送
+                continue
+            self._active_probes += 1
+            worker.start()
 
     def _on_probe_finished(self):
         # 在页面所属线程释放。不要用默认参数捕获发信者，否则信号会间接持有自己。
@@ -954,6 +997,8 @@ class ArchivePage(Canvas):
         worker.wait()
         self._probe_workers.remove(worker)
         worker.deleteLater()
+        self._active_probes -= 1
+        self._dispatch_probes()
         if not self.is_draining():
             self.threadsDrained.emit()
 
@@ -962,9 +1007,9 @@ class ArchivePage(Canvas):
 
     def _on_probed(self, path_str: str, info, err: str, gen: int = -1):
         p = Path(path_str)
-        self._probing.discard(p)
         if gen != self._gen:
-            return                     # 列表已被清空（换代）：丢弃在途回填
+            return                     # 旧代回填不能移除新一轮同名路径的“探测中”
+        self._probing.discard(p)
         if err:
             self._take_item(p)
             self._gui_log(f"[跳过] {err}")
@@ -1247,11 +1292,45 @@ class ArchivePage(Canvas):
             self.bar.setValue(lane_bar.value())
 
     # —— 运行 ——
+    def _on_stage(self, name: str, label: str, started: float):
+        worker = self.sender()
+        if worker not in self._workers():
+            return
+        self._display_stages[worker] = _DisplayStage(name, label, started)
+        slot = self._api_progress_slots.get(worker)
+        if slot is not None:
+            lane = self._api_workers[worker]
+            self.registry.set_progress(lane[0], 0, 0)
+            self.registry.set_fps(lane[0], 0)
+            self._api_progress_items[slot][1].setRange(0, 0)
+        if self.api_progress_panel.isHidden():
+            self.bar.setRange(0, 0)       # 未观测到进度，不把上一阶段的 100% 冒充当前进度
+        if not self._stage_timer.isActive():
+            self._stage_timer.start()
+        self._refresh_stage_display()
+
+    def _refresh_stage_display(self):
+        if not self._display_stages:
+            self._stage_timer.stop()
+            return
+        now = time.perf_counter()
+        active = []
+        for worker, state in self._display_stages.items():
+            detail = state.render(now)
+            active.append(detail)
+            slot = self._api_progress_slots.get(worker)
+            if slot is not None:
+                self._api_progress_items[slot][0].setText(f"通道 {slot + 1} · {state.name} · {detail}")
+        title = active[0] if len(active) == 1 else f"{len(active)} 个任务 · 各通道进度见下方"
+        self.window().setWindowTitle("CrispFrame — " + title)
+
     def _on_fps(self, fps: float):
-        """实时帧率上顶层窗口标题（ArchivePage 是中央控件，自身标题不可见）。"""
-        self.window().setWindowTitle(
-            f"CrispFrame — 存档中 · 实时 {fps:.1f} 帧/s")
-        lane = self._api_workers.get(self.sender())
+        worker = self.sender()
+        state = self._display_stages.get(worker)
+        if state is not None:
+            state.fps = fps
+            self._refresh_stage_display()
+        lane = self._api_workers.get(worker)
         if lane:
             self.registry.set_fps(lane[0], fps)
 
@@ -1334,6 +1413,7 @@ class ArchivePage(Canvas):
         self.worker = ArchiveWorker(items, crf, container,
                                     affinity_ids=self._affinity_ids)
         self.worker.taskProgress.connect(self._on_task_progress)
+        self.worker.stageChanged.connect(self._on_stage)
         self.worker.fpsTick.connect(self._on_fps)
         self.worker.log.connect(self._on_worker_log)
         self.worker.fileDone.connect(self._on_file_done)
@@ -1346,7 +1426,9 @@ class ArchivePage(Canvas):
         self.worker.start()
 
     def _on_file_done(self, name: str, ok: bool, msg: str):
-        lane = self._api_workers.get(self.sender())
+        worker = self.sender()
+        self._display_stages.pop(worker, None)
+        lane = self._api_workers.get(worker)
         if lane:
             jid, source, _ = lane
             rec = self.registry.get(jid)
@@ -1356,7 +1438,12 @@ class ArchivePage(Canvas):
                          "skipped" if any(k in msg for k in (
                              "输出已存在", "像素格式", "输出路径", "输出目录")) else "failed")
                 run_log().info("任务终态 %s：%s（%s）", state, source, msg)
-                self.registry.finish(jid, state, msg)
+                # Unmeasurable verification stages report 0/0 while running.
+                # On success publish the actual probed source duration atomically
+                # with the terminal state, not the last stage's unknown progress.
+                completed_s = (worker.items[0][1].duration
+                               if state == "done" and worker.items else None)
+                self.registry.finish(jid, state, msg, completed_s=completed_s)
             self._api_sync_status()
             return
         if ok:
@@ -1406,6 +1493,9 @@ class ArchivePage(Canvas):
             return
         self._sync_buttons()
         self.status.setFullText(msg)
+        self._stage_timer.stop()
+        self._display_stages.clear()
+        self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.window().setWindowTitle(getattr(self, "_base_title", "CrispFrame — 视频归档压缩"))
         self.start_btn.setText("开始存档")
@@ -1586,11 +1676,9 @@ class ArchivePage(Canvas):
     def _api_probe(self, group: _ApiGroup, jid: int, p: Path):
         """入组条目的轻量探测（VideoInfo 是 Worker 启动的必要条件）。"""
         w = ProbeWorker([p])
-        self._probe_workers.append(w)
         w.probed.connect(lambda ps, info, err, g=group, j=jid:
                          self._on_api_probed(g, j, Path(ps), info, err))
-        w.finished.connect(self._on_probe_finished)
-        w.start()
+        self._queue_probe(w, None)
 
     def _on_api_probed(self, group: _ApiGroup, jid: int, p: Path, info, err: str):
         r = self.registry.get(jid)
@@ -1648,6 +1736,7 @@ class ArchivePage(Canvas):
         lane_bar.setValue(0)
         worker.taskProgress.connect(self._on_task_progress)
         worker.taskProgress.connect(self.taskProgress)
+        worker.stageChanged.connect(self._on_stage)
         worker.fpsTick.connect(self._on_fps)
         worker.log.connect(self._on_worker_log)
         worker.fileDone.connect(self._on_file_done)
@@ -1661,6 +1750,7 @@ class ArchivePage(Canvas):
     def _api_worker_finished(self):
         worker = self.sender()
         worker.wait()
+        self._display_stages.pop(worker, None)
         jid, _, _ = self._api_workers.pop(worker)
         slot = self._api_progress_slots.pop(worker)
         label, lane_bar = self._api_progress_items[slot]
