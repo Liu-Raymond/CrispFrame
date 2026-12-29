@@ -141,6 +141,14 @@ _ARCHIVE_PIX_MAP = {
 }
 
 
+def canvas_size(width: int, height: int, rotation: int = 0) -> tuple[int, int]:
+    """保持原高，只扩宽。每侧补偶数列，确保 4:2:0 色度采样对齐。"""
+    if rotation % 180 == 90:
+        width, height = height, width
+    extra = max(0, 16 * height - 9 * width)
+    return width + 4 * ((extra + 18) // 36), height
+
+
 def archive_pix_fmt(src_pix: str) -> tuple[int, str] | None:
     """源像素格式 → (位深, 输出 pix_fmt)；不在支持表内返回 None。"""
     return _ARCHIVE_PIX_MAP.get(src_pix)
@@ -437,6 +445,19 @@ class CodecSettings:
     audio_bitrate_kbps: int = 192
     subtitle_mode: str = "copy"      # copy | drop
 
+    canvas_blur: int = 0
+
+    def output_template(self) -> str:
+        from .output import DEFAULT_NAME
+        if self.canvas_blur:
+            return "{name}.cf.blur-hq"
+        return DEFAULT_NAME
+
+    def encoding_label(self) -> str:
+        if self.canvas_blur:
+            return "H.264 高保真填充（中心区域优先）"
+        return f"SVT-AV1 crf{self.crf}/preset{self.preset}"
+
     # —— 序列化（配置文件用） ——
     def to_dict(self) -> dict:
         return asdict(self)
@@ -473,6 +494,11 @@ class CodecSettings:
 # ---------------------------------------------------------------- ffmpeg 命令构建
 
 def video_codec_args(s: CodecSettings) -> list[str]:
+    if s.canvas_blur:
+        if s.container not in ("mp4", "matroska"):
+            raise ValueError("高保真填充需要非零模糊档位和 MP4 或 MKV")
+        return ["-c:v", "libx264", "-preset", "medium", "-crf", "22",
+                "-x264-params", "aq-mode=1", "-pix_fmt", _pix(s.bit_depth)]
     return s.spec().codec_args(s.crf, s.preset, s.bit_depth,
                                s.quality_mode, s.bitrate_kbps)
 

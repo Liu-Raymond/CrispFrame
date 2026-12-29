@@ -27,7 +27,7 @@ from typing import NamedTuple
 
 from .segment_receipts import PartReceipt, context_key, decode_resume_stream, file_id, is_linklike, receipt_context
 from .encode_metrics import RecentRate
-from .codec import (CodecSettings, StreamPlan, audio_args, build_encode_config_kwargs, is_svt_8k_error,
+from .codec import (CodecSettings, canvas_size, StreamPlan, audio_args, build_encode_config_kwargs, is_svt_8k_error,
                     stream_overrides, svtav1_fix_preset)
 from .ffutils import VideoInfo, ffmpeg, ffprobe, probe, probe_streams, SUBPROC_FLAGS
 from .output import OutputError, ensure_output_dir, path_key, same_file
@@ -46,7 +46,10 @@ _US = 1_000_000
 
 
 def parts_dir(src: Path, cs: CodecSettings) -> Path:
-    return src.with_name(f"{src.stem}.cf.parts-crf{cs.crf}-{cs.container}")
+    suffix = f"-blur{cs.canvas_blur}" if cs.canvas_blur else ""
+    if cs.canvas_blur:
+        return src.with_name(f"{src.stem}.cf.parts-hq-{cs.container}{suffix}")
+    return src.with_name(f"{src.stem}.cf.parts-crf{cs.crf}-{cs.container}{suffix}")
 
 
 def _manifest_path(d: Path) -> Path:
@@ -85,6 +88,7 @@ def fingerprint(src: Path, cs: CodecSettings, info: VideoInfo) -> dict:
             "duration": round(info.duration, 3),
             "crf": cs.crf, "container": cs.container,
             "bit_depth": cs.bit_depth, "preset": cs.preset,
+            **({"canvas_blur": cs.canvas_blur, "canvas": list(canvas_size(info.width, info.height, info.rotation))} if cs.canvas_blur else {}),
             "cuts": _CUTS_REV}
 
 
@@ -178,7 +182,8 @@ def _part_encode(cs: CodecSettings, plan: StreamPlan) -> EncodeConfig:
     个个带着源片的 CodecDelay，解复用器给每个分片的首包挂"跳过 1024 采样"（见
     codec.stream_overrides）。"""
     return EncodeConfig(**{**build_encode_config_kwargs(cs, map_all=True), "audio_args": ["-c:a", "copy"]},
-                        stream_args=plan.seg_args)
+                        stream_args=plan.seg_args, canvas_blur=cs.canvas_blur,
+                        main_video=plan.main_video, bit_depth=cs.bit_depth)
 
 
 class _Grid(NamedTuple):
@@ -439,6 +444,9 @@ def run_segmented(
     # 与合并 `-y` 都会动到源片——此时什么都还没写，直接抛出、绝不进清理路径
     if same_file(src, out_path):
         raise OutputError(f"输出路径与源文件相同（归档不能覆盖源片）：{out_path}")
+    if cs.canvas_blur:
+        # AV1 控件的历史值不应使无损分片失效。
+        cs.crf, cs.preset = 30, 4
     pd = parts_dir(src, cs)
     if is_linklike(pd) or (pd.is_dir() and any(is_linklike(entry) for entry in pd.iterdir())):
         raise OutputError("分片缓存包含链接或重解析点，已停止以免读写其他文件。")
@@ -450,10 +458,14 @@ def run_segmented(
     encoding_started = False
 
     # ---- 8K 级 preset 主动上调（与单文件路径同款） ----
-    svt_fixed, svt_bumped = svtav1_fix_preset(cs.preset, info.width, info.height)
-    if svt_bumped:
+    roi_width = (info.height if info.rotation % 180 == 90 else info.width) if cs.canvas_blur else 0
+    size = canvas_size(info.width, info.height, info.rotation) if cs.canvas_blur else (info.width, info.height)
+    if cs.canvas_blur:
+        log(f"背景模糊 {cs.canvas_blur} 档 · {size[0]}×{size[1]} · 主体等比居中")
+    svt_fixed, svt_bumped = svtav1_fix_preset(cs.preset, *size)
+    if svt_bumped and not cs.canvas_blur:
         cs.preset = svt_fixed
-        log(f"⚠ {info.width}x{info.height} 为 8K 级分辨率，SVT-AV1 自动上调 preset{cs.preset}")
+        log(f"⚠ {size[0]}x{size[1]} 为 8K 级分辨率，SVT-AV1 自动上调 preset{cs.preset}")
 
     total_dur = info.duration
     n_segments = max(1, -(-int(total_dur * 10) // int(seg_secs * 10)))  # 向上取整
@@ -494,6 +506,8 @@ def run_segmented(
         others = [a for k in range(sum(st.codec_type == "video" for st in streams)) if k != plan.main_video
                   for a in ("-map", f"-0:v:{k}")]
         dry = _part_encode(cs, plan)
+        dry.canvas = size
+        dry.roi_width = roi_width
         dry.stream_args = [*plan.seg_args, *others]
         grid = _video_grid(src, dry)
     if nominal and grid is None:
@@ -514,6 +528,10 @@ def run_segmented(
     fp = fingerprint(src, cs, info)
     src_id = file_id(src)
     settings_id = cs.to_dict()
+    if cs.canvas_blur:
+        settings_id["high_fidelity"] = True  # 兼容已生成的高保真分片
+    if not cs.canvas_blur:
+        settings_id.pop("canvas_blur", None)  # 保持旧版分片凭据可用
     if plan.seg_args or plan.merge_args:
         # 逐流处理方式决定了分片里装了什么（封面轨是 copy 还是重编、哪些字幕轨
         # 没进分片）：处理方式一变旧分片就不能混用——把计划本身摘一笔进指纹，
@@ -608,6 +626,8 @@ def run_segmented(
         try:
             for attempt in range(2):
                 encode = _part_encode(cs, plan)
+                encode.canvas = size
+                encode.roi_width = roi_width
                 if audio_in_parts:
                     encode.audio_args = audio_args(cs)    # 源音轨放不进目标容器：只能在分片里转码
                 base = (i * seg_secs) if i else 0    # 进度口径：整片时间

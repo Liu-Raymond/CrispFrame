@@ -88,6 +88,7 @@ class ArchiveWorker(QThread):
         # 成品路径是开始/提交时按输出设置解析好的目标（crispframe.output），缺省 =
         # 默认规则（源片目录）；带跳过原因的条目不编码，只照常报未完成
         self.items = items
+        self.canvas_blur = 0
         self.crf = crf
         self.container = container
         self.affinity_ids = affinity_ids   # None=不干预；list=逐核勾选集合
@@ -186,6 +187,7 @@ class ArchiveWorker(QThread):
         crispframe.output）；None = 默认规则（源片目录 *.cf.archive-crfN）。
         失败/放弃清分片。"""
         cs = CodecSettings()              # 定版基线：svtav1 / preset4 / matroska / 10bit
+        cs.canvas_blur = self.canvas_blur
         cs.crf = self.crf
         cs.container = self.container
         ext = VIDEO_CONTAINERS[self.container]["ext"]
@@ -235,7 +237,7 @@ class ArchiveWorker(QThread):
 
         cont_label = VIDEO_CONTAINERS[self.container]["label"]
         self.log.emit(f"▶ {src.name}: {info.width}x{info.height}@{info.fps:.3f} "
-                      f"SVT-AV1 crf{cs.crf}/preset{cs.preset} → {cont_label.split('（')[0]}"
+                      f"{cs.encoding_label()} → {cont_label.split('（')[0]}"
                       f"（分段直编，每段 {run_seg_secs()}s，全流保留，色彩/时基跟随源），"
                       f"完成后自动验证")
         t0 = time.perf_counter()
@@ -303,7 +305,7 @@ class ArchiveWorker(QThread):
         self.log.emit("  验证：体积 / 元数据 / 全量解码查错（约数分钟到半小时，可放弃）...")
         with StageLog(self.log.emit, lambda text, now: self.stageChanged.emit(src.name, text, now)) as stages:
             vr = verify_output(
-                out, src, strict_metadata=True, stage_callback=stages,
+                out, src, strict_metadata=True, canvas_blur=bool(self.canvas_blur), stage_callback=stages,
                 progress_callback=lambda dn, t: self.taskProgress.emit(src.name, dn, t),
                 cancel_check=lambda: self._cancel or self._cancel_path == src)
         for line in vr.lines + vr.failures:
@@ -634,7 +636,8 @@ class ArchivePage(Canvas):
         heading = horizontal(settings)
         heading.addWidget(label("归档设置", "heading"))
         heading.addStretch()
-        heading.addWidget(label("SVT-AV1", "tag"))
+        self.encoder_tag = label("SVT-AV1", "tag")
+        heading.addWidget(self.encoder_tag)
         reset = button("", self._reset_settings, "reset", "small", "恢复默认画质、容器和输出设置")
         heading.addWidget(reset)
         settings.addSpacing(2)
@@ -659,6 +662,14 @@ class ArchivePage(Canvas):
         scale.addStretch()
         scale.addWidget(label("更小体积"))
         settings.addSpacing(3)
+        canvas = horizontal(settings)
+        canvas.addWidget(label("背景模糊", "subtitle"))
+        self.blur_box = ArchiveCombo()
+        self.blur_box.setAccessibleName("背景模糊")
+        self.blur_box.addItems(["关闭 · 原分辨率", "1 · 轻柔", "2 · 适中", "3 · 磨砂", "4 · 强烈"])
+        self.blur_box.setToolTip("开启后使用 H.264 高保真填充，主体按原像素居中，不缩放、不裁剪。仅左右扩展至约 16:9（2160×3840 → 6828×3840），并填充同步模糊背景")
+        canvas.addWidget(self.blur_box, 1)
+        self._fill_index = 0
         settings.addWidget(label("输出容器", "subtitle"))
         self.container_box = ArchiveCombo()
         self.container_box.setAccessibleName("输出容器")
@@ -827,6 +838,7 @@ class ArchivePage(Canvas):
         self.out_dir.textChanged.connect(self._queue_output_preview)
         self.name_box.currentTextChanged.connect(self._queue_output_preview)
         self.crf_slider.valueChanged.connect(self._queue_output_preview)   # 拖动只防抖后演算
+        self.blur_box.currentIndexChanged.connect(self._blur_changed)
         self.container_box.currentIndexChanged.connect(self._sync_output_preview)
         self.file_list.currentItemChanged.connect(lambda *_: self._sync_preview_label())
         self._sync_output_preview()
@@ -874,8 +886,29 @@ class ArchivePage(Canvas):
         self.container_hint.setText(spec["note"])
         self.container_hint.setToolTip(spec["note"])
 
+    def _blur_changed(self, level):
+        previous, self._fill_index = self._fill_index, level
+        if bool(previous) != bool(level):
+            if level:
+                self._previous_container = self.container_box.currentIndex()
+                self.container_box.setCurrentIndex(self.container_box.findData("mp4"))
+            else:
+                self.container_box.setCurrentIndex(self._previous_container)
+            self.container_box.setEnabled(not level)
+            self.crf_slider.setEnabled(not level)
+            self.encoder_tag.setText("H.264" if level else "SVT-AV1")
+            self._sync_crf(self.crf_slider.value())
+            if level:
+                self.crf_lab.setText("高保真")
+                self.crf_notes.setText("中心画质优先")
+            if self.name_box.currentText() == CodecSettings(canvas_blur=previous).output_template():
+                self.name_box.setEditText(CodecSettings(canvas_blur=level).output_template())
+            self._sync_output_preview()
+        self._sync_start_text()
+
     def _reset_settings(self):
         self.crf_slider.setValue(30)
+        self.blur_box.setCurrentIndex(0)
         self.container_box.setCurrentIndex(0)
         self.out_dir.clear()
         self.name_box.setEditText(DEFAULT_NAME)
@@ -1020,6 +1053,7 @@ class ArchivePage(Canvas):
         cs = CodecSettings()
         cs.crf = self.crf_slider.value()
         cs.container = self._container_key()
+        cs.canvas_blur = self.blur_box.currentIndex()
         if parts_dir(p, cs).exists():
             self._gui_log(f"[续跑] {p.name}: 发现未完成的存档分片，"
                                 f"点「继续存档」将从断点继续（CRF/容器需与上次一致）")
@@ -1412,6 +1446,7 @@ class ArchivePage(Canvas):
         self._base_title = self.window().windowTitle()
         self.worker = ArchiveWorker(items, crf, container,
                                     affinity_ids=self._affinity_ids)
+        self.worker.canvas_blur = self.blur_box.currentIndex()
         self.worker.taskProgress.connect(self._on_task_progress)
         self.worker.stageChanged.connect(self._on_stage)
         self.worker.fpsTick.connect(self._on_fps)
@@ -1864,6 +1899,7 @@ class ArchivePage(Canvas):
         cs = CodecSettings()
         cs.crf = self.crf_slider.value()
         cs.container = self._container_key()
+        cs.canvas_blur = self.blur_box.currentIndex()
         has_parts = any(parts_dir(p, cs).exists() for p, _ in self._items)
         self.start_btn.setText("继续存档" if has_parts else "开始存档")
 
@@ -1887,6 +1923,7 @@ class ArchivePage(Canvas):
             cs = CodecSettings()
             cs.crf = self.crf_slider.value()
             cs.container = self._container_key()
+            cs.canvas_blur = self.blur_box.currentIndex()
             for p, _ in self._items:
                 d = parts_dir(p, cs)
                 if d.exists():

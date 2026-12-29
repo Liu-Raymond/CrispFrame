@@ -24,6 +24,21 @@ class EncodeConfig:
     sub_args: list[str] | None = None      # 默认 []；非空时附带字幕流映射
     map_all_streams: bool = False          # 全流保留（多音轨/字幕/章节/元数据）
     stream_args: list[str] | None = None   # 逐流编码修正（如 -c:v:1 copy），置于通用编码参数之后
+    canvas_blur: int = 0
+    roi_width: int = 0
+    canvas: tuple[int, int] | None = None
+    main_video: int = 0
+    bit_depth: int = 8
+
+
+def _blur_filter(level: int, depth: int, canvas: tuple[int, int]) -> str:
+    width, height = canvas
+    sigma = {1: 12, 2: 24, 3: 40, 4: 64}[level] * height / 1080
+    fmt = "yuv420p10" if depth == 10 else "yuv420"
+    # 先裁背景再放大，避免生成超高的中间帧。主体直接送入 overlay。
+    return (f"split[base][subject];[base]crop=iw:trunc(iw*{height}/{width}/2)*2,"
+            f"scale={width}:{height},setsar=1,gblur=sigma={sigma}:steps=3[bg];"
+            f"[bg][subject]overlay=(W-w)/2:0:format={fmt}")
 
 
 SEEK_BACK = 15.0      # 分段编码第一跳寻址点默认退后这么多秒（覆盖常见 GOP）
@@ -64,8 +79,20 @@ def encode_cmd(
         cmd += ["-map", "0", "-dn", "-map_chapters", "0", "-map_metadata", "0"]
     else:
         cmd += ["-map", "0:v:0", "-map", "0:a?"]
-    for n_video, end_pts in trim or ():
-        cmd += [f"-filter:v:{n_video}", f"trim=end_pts={end_pts}"]
+    filters = {n: f"trim=end_pts={pts}" for n, pts in trim or ()}
+    if encode.canvas_blur:
+        n = encode.main_video
+        if encode.canvas is None:
+            raise ValueError("背景模糊需要源片画布尺寸")
+        blur = _blur_filter(encode.canvas_blur, encode.bit_depth, encode.canvas)
+        if encode.roi_width:
+            # x264 优先采用第一块 ROI。中心降低量化强度，其余区域提高量化强度。
+            left = (encode.canvas[0] - encode.roi_width) // 2
+            blur += (f",addroi={left}:0:{encode.roi_width}:ih:-6/51:clear=1"
+                     ",addroi=0:0:iw:ih:8/51")
+        filters[n] = f"{filters[n]},{blur}" if n in filters else blur
+    for n_video, chain in filters.items():
+        cmd += [f"-filter:v:{n_video}", chain]
     # 时基跟随源（ffmpeg 9 已无 -vsync）；重编码视频 + 音轨/字幕按容器策略
     cmd += ["-fps_mode", "passthrough", *(encode.args or [])]
     audio = encode.audio_args if encode.audio_args is not None else ["-c:a", "copy"]

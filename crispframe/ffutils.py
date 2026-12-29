@@ -68,6 +68,7 @@ class VideoInfo:
     fps: float
     frames: int  # 0 = 未知（按时长估算）
     duration: float
+    rotation: int = 0
 
     @property
     def fps_str(self) -> str:
@@ -97,6 +98,11 @@ def content_duration(fmt: dict) -> float:
     return max(0.0, dur)
 
 
+def stream_rotation(stream: dict) -> int:
+    return next((int(item["rotation"]) for item in stream.get("side_data_list", [])
+                 if "rotation" in item), 0)
+
+
 def probe(path: str | Path, *, timeout: float | None = None) -> VideoInfo:
     path = Path(path)
     if not path.exists():
@@ -109,7 +115,7 @@ def probe(path: str | Path, *, timeout: float | None = None) -> VideoInfo:
         try:
             out = subprocess.run(
                 [ffprobe(), "-v", "error", "-select_streams", "V:0",
-                 "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames",
+                 "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames:stream_side_data=rotation",
                  "-show_entries", "format=duration,start_time,format_name",
                  "-of", "json", str(path)],
                 capture_output=True, text=True, check=True, timeout=timeout, **SUBPROC_FLAGS,
@@ -126,7 +132,7 @@ def probe(path: str | Path, *, timeout: float | None = None) -> VideoInfo:
             if not frames and duration:
                 frames = int(duration * fps)
             return VideoInfo(path, int(st["width"]), int(st["height"]),
-                             fps, frames, duration)
+                             fps, frames, duration, stream_rotation(st))
         except (subprocess.CalledProcessError, json.JSONDecodeError,
                 KeyError, IndexError) as e:
             last = e

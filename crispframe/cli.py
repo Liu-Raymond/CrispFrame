@@ -124,10 +124,10 @@ def _explicit_target(o: Path, src: Path, cs: CodecSettings, usable, *,
         if os.path.exists(o) and not os.path.isdir(o):
             raise OutputError(f"输出路径没有扩展名、无法确定容器：{o}（请用容器扩展名，"
                               f"如 {cs.ext()}）")
-        return plan_output(src, cs.crf, cs.ext(), OutputSpec(dir=str(_abs(o))),
+        return plan_output(src, cs.crf, cs.ext(), OutputSpec(dir=str(_abs(o)), name=cs.output_template()),
                            force=force)
     if os.path.isdir(o):                  # 以 .mkv 之类结尾的已有目录：按目录对待
-        return plan_output(src, cs.crf, cs.ext(), OutputSpec(dir=str(_abs(o))),
+        return plan_output(src, cs.crf, cs.ext(), OutputSpec(dir=str(_abs(o)), name=cs.output_template()),
                            force=force)
     key = container_key_for(o.suffix.lower())
     if key is None or key not in usable:
@@ -175,6 +175,10 @@ def main(argv=None) -> int:
                          f"{{parent}} 源片所在文件夹名；与 -o 互斥")
     ap.add_argument("--crf", type=int, default=None,
                     help="SVT-AV1 恒定画质（默认 30；25-27 稳 / 30 甜点 / 32 省）")
+    ap.add_argument("--high-fidelity", action="store_true",
+                       help="高保真填充（H.264 分区域编码，默认 MP4、模糊 2 档）")
+    ap.add_argument("--canvas-blur", type=int, choices=range(5), default=None,
+                    help="保持主体原像素，仅左右填充模糊背景至约 16:9，1–4 档，默认 0 关闭")
     ap.add_argument("--preset", default=None,
                     help="SVT 速度档 1-13（默认 4，越小越慢越省；8K 级源自动 ≥5）")
     ap.add_argument("--container", default=None,
@@ -198,6 +202,13 @@ def main(argv=None) -> int:
         ap.error("-o/--output 已给出完整路径，不能与 --output-dir / --name 同用")
 
     # ---- --verify-only：只对已有成品跑验证，不编码（位置参数可选作对照源） ----
+    if args.canvas_blur or args.high_fidelity:
+        if args.crf is not None or args.preset is not None:
+            ap.error("所选填充模式不使用 --crf 或 --preset")
+        if args.canvas_blur == 0:
+            ap.error("所选填充模式需要 1–4 档背景模糊")
+    if args.canvas_blur is None:
+        args.canvas_blur = 2 if args.high_fidelity else 0
     if args.verify_only:
         target = Path(args.verify_only)
         if not target.exists():
@@ -211,7 +222,7 @@ def main(argv=None) -> int:
             src = args.input
         print(f"验证（体积/元数据/全量解码查错）: {target}")
         with StageLog(lambda m: print(m, flush=True)) as stages:
-            vr = verify_output(target, src, strict_metadata=src is not None, stage_callback=stages)
+            vr = verify_output(target, src, strict_metadata=src is not None, canvas_blur=bool(args.canvas_blur), stage_callback=stages)
         for line in vr.lines:
             print("  " + line)
         for f in vr.failures:
@@ -229,7 +240,7 @@ def main(argv=None) -> int:
         return 2
 
     # ---- 存档预检 ----
-    cs = CodecSettings()          # 定版存档基线：svtav1/crf30/preset4/mkv
+    cs = CodecSettings(canvas_blur=args.canvas_blur)
     spec = cs.spec()
     if args.crf is not None:
         cs.crf = max(spec.crf_range[0], min(spec.crf_range[1], args.crf))
@@ -237,6 +248,11 @@ def main(argv=None) -> int:
         p = args.preset[1:] if args.preset[:1] in ("p", "P") else args.preset
         cs.preset = max(spec.preset_range[0], min(spec.preset_range[1], int(p)))
     usable = available_containers("svtav1")
+    if cs.canvas_blur:
+        cs.container = "mp4"
+        usable = {k: v for k, v in usable.items() if k in ("mp4", "matroska")}
+        if args.container and container_key_for(args.container) not in usable:
+            ap.error("高保真填充仅支持 MP4 或 MKV")
     if args.container:
         # 容器键与扩展名都认：--container mp4 与 --container .mp4 同义
         key = container_key_for(args.container)
@@ -268,7 +284,7 @@ def main(argv=None) -> int:
             out_path = plan_output(
                 args.input, cs.crf, cs.ext(),
                 OutputSpec(dir=str(_abs(args.output_dir)) if args.output_dir else None,
-                           name=args.name or DEFAULT_NAME),
+                           name=args.name or cs.output_template()),
                 force=args.force)
     except OutputError as e:
         msg = str(e)
@@ -293,7 +309,7 @@ def main(argv=None) -> int:
         return 2
 
     verify_tag = "编码后自动验证" if not args.no_verify else "验证已跳过"
-    print(f"存档: SVT-AV1 crf{cs.crf}/preset{cs.preset} → {cs.container}，"
+    print(f"存档: {cs.encoding_label()} → {cs.container}，"
           f"分段直编（断点可续跑/暂停），全流保留（多音轨/字幕/章节），"
           f"色彩/时基跟随源，{verify_tag}")
     print(f"输出: {out_path}")
@@ -356,7 +372,7 @@ def main(argv=None) -> int:
     if not args.no_verify:
         print("\n编码后验证（体积 / 元数据 / 全量解码查错）...")
         with StageLog(lambda m: print(m, flush=True)) as stages:
-            vr = verify_output(out_path, args.input, strict_metadata=True, stage_callback=stages)
+            vr = verify_output(out_path, args.input, strict_metadata=True, canvas_blur=bool(args.canvas_blur), stage_callback=stages)
         for line in vr.lines:
             print("  " + line)
         for f in vr.failures:

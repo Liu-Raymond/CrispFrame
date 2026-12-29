@@ -20,9 +20,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .codec import canvas_size
 from .verify_stats import DecodeLog
 from .audio_dts import NULL_DTS, prove_audio_collisions
-from .ffutils import ffmpeg, ffprobe, SUBPROC_FLAGS, content_duration
+from .ffutils import stream_rotation, ffmpeg, ffprobe, SUBPROC_FLAGS, content_duration
 
 
 def human_size(n: int) -> str:
@@ -89,7 +90,7 @@ def _probe_verify_meta(path: Path) -> tuple[dict, float]:
         try:
             out = subprocess.run(
                 [ffprobe(), "-v", "error", "-select_streams", "V:0",
-                 "-show_entries", "stream=index,width,height,r_frame_rate,pix_fmt:format=duration,start_time,format_name",
+                 "-show_entries", "stream=index,width,height,r_frame_rate,pix_fmt:stream_side_data=rotation:format=duration,start_time,format_name",
                  "-of", "json", str(path)],
                 capture_output=True, text=True, check=True, **SUBPROC_FLAGS,
             ).stdout
@@ -315,7 +316,7 @@ def verify_output(
     strict_metadata: bool = True,
     progress_callback=None,      # progress_callback(done_s, total_s)
     cancel_check=None,           # -> bool，True 时终止解码并标记 canceled
-    *, stage_callback=None,     # stage_callback(str)，阶段无可靠百分比时不虚构进度
+    *, canvas_blur=False, stage_callback=None,     # stage_callback(str)，阶段无可靠百分比时不虚构进度
 ) -> VerifyResult:
     """对成品执行三项验证并返回结构化结果（含可直接打印的 ✓/✗ 行）。"""
     out = Path(out)
@@ -341,10 +342,13 @@ def verify_output(
         src_meta, r.src_duration = _probe_verify_meta(Path(src))
         r.lines.append(f"源片: {_meta_line(src_meta, r.src_duration)}")
         if strict_metadata:
+            source_size = int(src_meta["width"]), int(src_meta["height"])
+            expected = canvas_size(*source_size, stream_rotation(src_meta)) if canvas_blur else source_size
             same = (int(meta["width"]), int(meta["height"]), meta["pix_fmt"]) == \
-                   (int(src_meta["width"]), int(src_meta["height"]),
-                    src_meta["pix_fmt"]) and fps_match(meta["r_frame_rate"],
+                   (*expected, src_meta["pix_fmt"]) and fps_match(meta["r_frame_rate"],
                                                        src_meta["r_frame_rate"])
+            if canvas_blur:
+                r.lines.append(f"目标画布 {expected[0]}×{expected[1]}，帧率和像素格式跟随源片")
             r.lines.append("✓ 分辨率/帧率/像素格式一致" if same
                            else "✗ 分辨率/帧率/像素格式不一致")
             if not same:
