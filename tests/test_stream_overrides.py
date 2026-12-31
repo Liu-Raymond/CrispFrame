@@ -32,12 +32,14 @@ D2. 真 ffmpeg：start_time = 5 的 MKV 源 + 挂回字幕 → MP4，时长按�
    验证不误报）、字幕跟画面走、片尾完整
 K. 真 ffmpeg：起点为正的 MPEG-TS（1.4s / 小时级）与整体平移的 MP4 → MKV，时长不被
    多减、成品帧数与音频包数都 = 源片（不丢片尾、不丢边界帧）、边界处画面连续
-L. 段边界落在 ffmpeg 能精确切开的时刻：L1 仿真（段首 -ss 的值取整到流时基、段尾按取整到
-   网格的帧时间卡 -t、流拷贝的流同样先取整——各种帧率 × 首帧相位 × 流时基下每帧恰好属于
-   一段，切点对各路流时基都不向上取整；去掉段尾 trim 就出事）；L2 真 ffmpeg 多帧率 / 容器 /
-   相位 → 帧数与音频包数对齐、边界处画面与声音连续；L3 音轨转码 = 分片拷贝、合并时整条
-   一次编（修前每个段边界约 30ms 编码器预热静音并逐段推后）；L4 粗时基（一帧 = 整数个
-   流时基格的 MP4 / AVI / MKV）
+L. 段边界落在 ffmpeg 能精确切开的时刻：L1 仿真（段首 -ss 的值取整到流时基、段尾按编码器时基
+   比段内时间卡 -t——编码器时基 = 源流时基时帧时间戳不取整、取默认 1/帧率 时就近取整到整格、
+   流拷贝的流同样先取整——各种帧率 × 首帧相位 × 流时基 × 慢漂下每帧恰好属于一段；去掉段尾
+   trim 就出事；编码器时基取 1/帧率 时慢漂源在段边界丢帧 = 2026-12-31 的实证 bug）；L2 真
+   ffmpeg 多帧率 / 容器 / 相位 → 帧数与音频包数对齐、边界处画面与声音连续；L3 音轨转码 =
+   分片拷贝、合并时整条一次编（修前每个段边界约 30ms 编码器预热静音并逐段推后）；L4 粗时基
+   （一帧 = 整数个流时基格的 MP4 / AVI / MKV）；L5 真 ffmpeg：头几帧在网格上、之后时间戳
+   慢漂的源（4K60 录屏实证）→ 帧数 = 源片，编码器时基取默认值时就少一帧
 """
 import json
 import math
@@ -57,7 +59,7 @@ from crispframe.codec import (CodecSettings, CoverFile, StreamPlan, build_encode
                               stream_overrides, subtitle_transcode_target)
 from crispframe.ffutils import (SUBPROC_FLAGS, StreamInfo, content_duration, ffmpeg, ffprobe,
                                 probe, probe_streams)
-from crispframe.pipeline import EncodeConfig, run_passthrough
+from crispframe.pipeline import EncodeConfig, encode_cmd, run_passthrough
 
 TMP = Path("tmp")
 SRT = TMP / "streamtest_sub.srt"
@@ -161,30 +163,41 @@ def _llrint(x: float) -> int:
     return math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
 
 
-def _sim_owners(cuts: list[float], shift: float, fr: float, pos, quantum: float, total: float,
-                probes=None, trim_end: bool = True) -> list[tuple[int, int, list[int]]]:
+def _sim_owners(cuts: list[float], shift: float, fr: float, pos, tb,
+                probes=None, trim_end: bool = True, enc_tb: str = "stream") -> list[tuple[int, int, list[int]]]:
     """按 ffmpeg 9 的分段判定做仿真：每条边界前后各 3 帧，各自被哪些段留下。
 
     pos(j) = 帧 j 在 -itsoffset 平移后时间轴上的原始格位置（已按流时基量化；1 格 = 1/fr 秒），
-    cuts = 各边界秒数（微秒精度），total = 末段 -t 的终点（秒，平移后时间轴）。段 i 的起点
-    S_i = cuts[i-1]（段 0 为 0）：
-    - 段首（trim_out）：-ss 的值先取整到流时基 quantum，帧的原始位置 ≥ 它才要；
-    - 时长（trim_out 的 duration，同样取整到流时基）：原始位置 − 本段首帧原始位置 < 它；
-    - 段尾（-t）：送编码器前取整到网格的段内时间 ≥ 段长即停；
+    tb = 流时基 (分子, 分母)；None = 量不到（位置不量化、-ss/-t 的值也不取整）。cuts = 各边界
+    秒数（微秒精度）。段 i 的起点 S_i = cuts[i-1]（段 0 为 0），末段不挂 -t：
+    - 段首（trim_out）：-ss 的值先取整到流时基，帧的原始位置 ≥ 它才要；
+    - trim_out 的时长：-t 的微秒值取整到流时基，原始位置 − 本段首帧原始位置 < 它；
+    - 段尾（-t）：段内时间 ≥ 段长（微秒；encode_cmd 把段长写成 6 位小数）即停。enc_tb="stream"
+      （2026-12-31 起：编码器时基 = 源流时基）时帧时间戳不取整，段内时间 = 原始位置 − 本段
+      段首阈值（-ss 的值取整到流时基后从每帧减掉）；enc_tb="grid"（之前的默认 1/帧率）时帧
+      位置与本段起点各自就近取整到整格再相减——离切点不到半格的帧取整后到了界上，被本段
+      丢掉，下一段又嫌它早；
     - 非末段视频链上的 trim=end_pts（trim_end）：原始位置 ≥ 下一段的段首阈值就不留在本段。
+    比较全用整数格 / 分数算（ffmpeg 是整数比较；浮点噪声会把恰好落在阈值上的帧判到另一边）。
     返回 [(边界序号 k, 帧号 j, [留下它的段号…])]；一帧应当恰好被一段留下。"""
-    q = quantum * fr if quantum > 0 else 0.0
+    fr_q = Fraction(fr).limit_denominator(10 ** 6)          # 每秒多少格
+    quantum = Fraction(tb[0], tb[1]) if tb and tb[0] > 0 else None   # 流时基一格的秒数
+    per_tick = fr_q * quantum if quantum is not None else Fraction(1)   # 一格流时基 = 多少格（帧）
 
-    def qu(x: float) -> float:                    # 取整到流时基（同 ffmpeg 的 av_rescale_q）
-        return _llrint(x / q) * q if q > 0 else x
+    def ticks(x: float):                           # 格位置 → 流时基整数格（同 ffmpeg 的 av_rescale_q）
+        return _llrint(Fraction(x) / per_tick) if quantum is not None else Fraction(x)
+
+    def us(x) -> Fraction:                         # 格位置 → 微秒（精确）
+        return Fraction(x) * 10 ** 6 / fr_q
 
     bounds = [0.0, *(c * fr for c in cuts)]       # 各段起点（格）
-    ends = [*bounds[1:], (total + shift) * fr]    # 各段终点（格）
-    thresh = [qu(b) for b in bounds]              # 段首阈值：-ss 的值取整到流时基
+    thresh = [ticks(b) for b in bounds]            # 段首阈值：-ss 的值取整到流时基（整数格）
+    rec_us = [round((c - p) * 1e6) for p, c in zip([0.0, *cuts], cuts)]   # 各非末段 -t（微秒）
+    dur = [ticks(Fraction(r, 10 ** 6) * fr_q) for r in rec_us]   # trim_out 的时长：-t 取整到流时基
 
     def first(i: int) -> int:                     # 段 i 的首帧帧号（原始位置 ≥ 段首阈值）
-        j = max(0, math.floor(thresh[i] - pos(0)) - 2)
-        while pos(j) < thresh[i]:
+        j = max(0, math.floor((thresh[i] - ticks(pos(0))) * per_tick) - 2)
+        while ticks(pos(j)) < thresh[i]:
             j += 1
         return j
 
@@ -194,16 +207,23 @@ def _sim_owners(cuts: list[float], shift: float, fr: float, pos, quantum: float,
             continue
         n = first(k)
         for j in range(n - 3, n + 4):
+            w = ticks(pos(j))
             owners = []
             for i in (k - 1, k):
-                w = pos(j)
                 if i and w < thresh[i]:
                     continue                                   # 段首：-ss
-                if trim_end and i < len(cuts) and w >= thresh[i + 1]:
+                if i == len(cuts):                             # 末段：只卡段首
+                    owners.append(i)
+                    continue
+                if trim_end and w >= thresh[i + 1]:
                     continue                                   # 段尾：视频链 trim=end_pts
-                if w - pos(first(i)) >= qu(ends[i] - bounds[i]):
+                if w - ticks(pos(first(i))) >= dur[i]:      # 两边同为流时基格
                     continue                                   # trim_out 的时长
-                if round((_llrint(w) - _llrint(bounds[i])) * 1e6 / fr) >= round((ends[i] - bounds[i]) * 1e6):
+                if enc_tb == "stream":
+                    inner = (w - thresh[i]) * per_tick         # 段内时间（格）
+                else:
+                    inner = _llrint(w * per_tick) - _llrint(bounds[i])
+                if us(inner) >= rec_us[i]:
                     continue                                   # 段尾：-t
                 owners.append(i)
             out.append((k, j, owners))
@@ -459,6 +479,20 @@ def main() -> int:
           bool(cmd) and cmd.index("-map") < cmd.index("-0:s:0")
           and cmd.index("-c:v:1") > cmd.index("-c:v")
           and cmd[cmd.index("-c:v:1") + 1] == "copy")
+    # 编码器时基跟随源流时基：只给分段存档的重编码视频轨（类型内序号），排在 -fps_mode passthrough
+    # 之后；整片直编与量网格的干跑不带（干跑要量的就是 ffmpeg 默认的 1/帧率 网格）
+    enc_b = EncodeConfig(**build_encode_config_kwargs(cs, map_all=True))
+    cmd_b = encode_cmd(SRC, enc_b, 0.0, 4.0, 0.0, None, None, seek=0.0, trim=[(0, 4608), (2, 4608)],
+                       stream_time_base=[0, 2])
+    check("B2 分段命令：重编码的视频轨各带 -enc_time_base:v:N demux，排在 -fps_mode passthrough 之后、输出文件之前",
+          cmd_b[cmd_b.index("-enc_time_base:v:0") + 1] == "demux"
+          and cmd_b[cmd_b.index("-enc_time_base:v:2") + 1] == "demux"
+          and cmd_b.index("-fps_mode") < cmd_b.index("-enc_time_base:v:0") < len(cmd_b) - 1
+          and "-enc_time_base:v:1" not in cmd_b)
+    check("B3 整片直编与量网格的干跑不带 -enc_time_base",
+          not any(a.startswith("-enc_time_base") for a in encode_cmd(SRC, enc_b))
+          and not any(a.startswith("-enc_time_base") for a in encode_cmd(
+              SRC, enc_b, log_options=["-debug_ts"], output=["-f", "null", "-"])))
 
     # ================= C. 真 ffmpeg：封面图 + tx3g → MKV =================
     streams = probe_streams(SRC)
@@ -795,16 +829,19 @@ def main() -> int:
         _verify(f"K1 {label}：严格验证通过", out_k, src_k)
 
     # ================= L. 段边界：ffmpeg 能精确切开的时刻 =================
-    # ffmpeg 的分段判定：段首按 -ss 的值（先取整到流时基）卡原始时间戳；段尾按送进编码器前
-    # 取整到 1/帧率 网格后的段内时间卡 -t；流拷贝的流（音轨/字幕）按微秒精确比，但 -ss 的值
-    # 同样先取整（整数 pts 过得了，不丢包）。贴着帧切就两边结论相反、丢一帧（K 的源每个
-    # 边界都中招；23.976fps 的片子 600s 不是整数帧，第 5 个边界中招）。切法见
-    # archive_job._plan_cuts：开工前让 ffmpeg 自己报出网格与头几帧的位置（_video_grid，映射
-    # 必须与正式分段相同——原点随映射变），-itsoffset 把首帧对到整格附近，边界贴着「下一段
-    # 首帧」放（帧位置按头几帧反推），段尾用视频链上的 trim=end_pts 与下一段 -ss 取同一个
-    # 时基格阈值。
-    # L1 仿真：按这套判定规则模拟 600s 分段——各种帧率 × 首帧相位 × 流时基，边界两侧每帧
-    #     恰好属于一段；去掉段尾 trim 就会出事（证明它不是摆设）
+    # ffmpeg 的分段判定：段首按 -ss 的值（先取整到流时基）卡原始时间戳；段尾按编码器时基比段内
+    # 时间卡 -t（编码器时基 = 源流时基时帧时间戳不取整；取默认 1/帧率 时就近取整到整格）；
+    # 流拷贝的流（音轨/字幕）按微秒精确比，但 -ss 的值同样先取整（整数 pts 过得了，不丢包）。
+    # 切法见 archive_job._plan_cuts：开工前让 ffmpeg 自己报出网格与头几帧的位置（_video_grid，
+    # 映射必须与正式分段相同——原点随映射变），-itsoffset 把首帧对到整格附近，边界贴着「下一段
+    # 首帧」放（帧位置按头几帧反推），段尾用视频链上的 trim=end_pts 与下一段 -ss 取同一个时基格
+    # 阈值。2026-12-31 起正式分段的编码器时基跟随源流时基（pipeline.encode_cmd 的
+    # stream_time_base）：此前按 1/帧率 取整，切点下方半格（半帧）之内的帧过得了 trim、却到了
+    # -t 的界上，下一段又嫌它早——时间戳不在帧率网格上的源片（4K60 录屏的帧周期 256.005 格，
+    # 600s 边界处相位落后 37 格）在段边界丢帧，头几帧量出的网格外推不到那里。
+    # L1 仿真：按这套判定规则模拟 600s 分段——各种帧率 × 首帧相位 × 流时基 × 慢漂，边界两侧
+    #     每帧恰好属于一段；去掉段尾 trim 就会出事（证明它不是摆设）；编码器时基取回 1/帧率
+    #     慢漂源就丢帧（2026-12-31 之前的行为）
     nominal_l = [600.0 * k for k in range(1, 262)]
     probes_l = set(range(1, 25)) | {100, 180, 260, 261}
     fams = ((24, (1, 12288)), (24000 / 1001, (1, 24000)), (30000 / 1001, (1, 90000)),
@@ -813,22 +850,29 @@ def main() -> int:
             (24, (1, 24)), (24, (1, 48)), (30000 / 1001, (1001, 30000)),   # 粗时基（AVI 等）
             (24, (0, 1)))                           # 量不到流时基
     enc_tbs = {fr_l: Fraction(1 / fr_l).limit_denominator(10 ** 6).as_integer_ratio() for fr_l, _ in fams}
-    bad, bad_notrim, fallbacks = [], [], 0
+    bad, bad_notrim, bad_grid, fallbacks = [], [], [], 0
     late, early = {"reg": 0.0, "deg": 0.0}, {"reg": 0.0, "deg": 0.0}
-    # 每个用例 (帧率, 流时基, 首帧相位, 抖动)：抖动 None = 时间戳是理想格点就近取整出来的（常见
-    # 源片）；否则每帧在 ±3 格内乱跳（VFR 式），预测器对不上模型，只能退回保守余量
-    cases_l = [(fr_l, (num_l, den_l), phase_i, None) for fr_l, (num_l, den_l) in fams
+    # 每个用例 (帧率, 流时基, 首帧相位, 抖动, 慢漂)：抖动 None = 时间戳是理想格点就近取整出来的
+    # （常见源片）；否则每帧在 ±3 格内乱跳（VFR 式），预测器对不上模型，只能退回保守余量。
+    # 慢漂 = 每帧落后多少格：每 1000 帧落后 1 格流时基（用户实证的 4K60 录屏就是这速度，帧周期
+    # 256.005 格），头 16 帧量出来还在网格上（预测"准确"），一条 600s 边界处已落后 14～36 格——
+    # 正落在切点下方半格之内
+    cases_l = [(fr_l, (num_l, den_l), phase_i, None, 0.0) for fr_l, (num_l, den_l) in fams
                for phase_i in [i / 25 for i in range(25)] + [0.0199, 0.0201, 0.4999, 0.5001, 0.98, 0.9999, 37.25]]
-    cases_l.append((24000 / 1001, (1, 1000), 0.37, 3.0))
-    for fr_l, (num_l, den_l), phase_i, jitter in cases_l:
+    cases_l.append((24000 / 1001, (1, 1000), 0.37, 3.0, 0.0))
+    drift_fams = ((60, (1, 15360)), (60000 / 1001, (1, 90000)), (24000 / 1001, (1, 24000)),
+                  (24000 / 1001, (1, 1000)), (30000 / 1001, (1, 90000)), (25, (1, 1000)))
+    cases_l += [(fr_l, tb_l, phase_i, None, 0.001 * tb_l[0] / tb_l[1] * fr_l) for fr_l, tb_l in drift_fams
+                for phase_i in (0.0, 0.3, 0.7)]
+    for fr_l, (num_l, den_l), phase_i, jitter, drift in cases_l:
         quantum_l = num_l / den_l
         q_l = quantum_l * fr_l
 
         def qu0(x: float, q_l=q_l) -> float:        # 源片里的时间戳本来就量化在流时基上
             return _llrint(x / q_l) * q_l if q_l > 0 else x
 
-        def raw(j: int, phase_i=phase_i, q_l=q_l, jitter=jitter) -> float:    # 平移前的格位置（格）
-            return phase_i + j + (0.0 if jitter is None else jitter * q_l * math.sin(j * 12.9898))
+        def raw(j: int, phase_i=phase_i, q_l=q_l, jitter=jitter, drift=drift) -> float:   # 平移前的格位置（格）
+            return phase_i + j - drift * j + (0.0 if jitter is None else jitter * q_l * math.sin(j * 12.9898))
 
         frames_l = tuple(_llrint(raw(j) / q_l) for j in range(aj._GRID_FRAMES)) if q_l > 0 else ()
         grid_l = aj._Grid(fr_l, qu0(phase_i + 2.0), quantum_l, frames_l, enc_tbs[fr_l],
@@ -837,18 +881,20 @@ def main() -> int:
         model_l = aj._FrameModel(grid_l, shift_l)
         if jitter is None and num_l:                 # 规则时间戳：每条边界都该预测得出首帧
             fallbacks += sum(model_l.next_frame_us(b) is None for b in nominal_l)
-        pos_l = lambda j, raw=raw, qu0=qu0, shift_l=shift_l, fr_l=fr_l, q_l=q_l: qu0(raw(j)) + shift_l * fr_l
+        pos_l = lambda j, raw=raw, qu0=qu0, shift_l=shift_l, fr_l=fr_l: qu0(raw(j)) + shift_l * fr_l
         kind_l = "reg" if num_l and jitter is None else "deg"     # 降级用例：量不到时基 / 不规则抖动
         for c, b in zip(cuts_l, nominal_l):
             late[kind_l] = max(late[kind_l], c - b - shift_l)
             early[kind_l] = min(early[kind_l], c - b - shift_l)
-        for trim_end, sink in ((True, bad), (False, bad_notrim)):
-            for k, j, owners in _sim_owners(cuts_l, shift_l, fr_l, pos_l, quantum_l,
-                                            nominal_l[-1] + 0.9, probes_l, trim_end):
+        for trim_end, enc_tb, sink in ((True, "stream", bad), (False, "stream", bad_notrim),
+                                       (True, "grid", bad_grid)):
+            for k, j, owners in _sim_owners(cuts_l, shift_l, fr_l, pos_l, (num_l, den_l), probes_l,
+                                            trim_end, enc_tb):
                 if len(owners) != 1:
-                    sink.append((fr_l, round(phase_i, 4), quantum_l, jitter, k, owners))
-    check(f"L1 仿真：{len(fams)} 种帧率×流时基 × 32 种首帧相位 + 不规则抖动，600s 边界两侧每帧"
-          f"恰好属于一段（异常 {len(bad)}：{bad[:3]}）", not bad)
+                    sink.append((fr_l, round(phase_i, 4), quantum_l, jitter, drift, k, owners))
+    bad_grid_drift = [x for x in bad_grid if x[4]]
+    check(f"L1 仿真：{len(fams)} 种帧率×流时基 × 32 种首帧相位 + 不规则抖动 + {len(drift_fams)} 种慢漂源，"
+          f"600s 边界两侧每帧恰好属于一段（异常 {len(bad)}：{bad[:3]}）", not bad)
     check(f"L1 规则时间戳的源每条边界都预测得出下一段首帧（退回保守余量的 {fallbacks} 条）、"
           f"切点落在名义时刻之后一帧之内（最晚 {late['reg'] * 1000:.1f}ms）、绝不早于名义时刻"
           f"（最早 {early['reg'] * 1000:.3f}ms ≥ -0.002ms）",
@@ -859,6 +905,9 @@ def main() -> int:
           early["deg"] >= -(0.5 / 24000 * 1001 + 0.006) and late["deg"] <= 0.5 / 24000 * 1001 + 0.002)
     check(f"L1 对照：去掉段尾的 trim，同样的切点就有帧重复/丢失（{len(bad_notrim)} 处）",
           len(bad_notrim) > len(bad))
+    check(f"L1 对照：编码器时基取默认的 1/帧率（2026-12-31 之前），同样的切点慢漂源就在段边界丢帧"
+          f"（{len(bad_grid_drift)} 处：{bad_grid_drift[:2]}；规则时间戳的源 {len(bad_grid) - len(bad_grid_drift)} 处）",
+          len(bad_grid_drift) > 0)
 
     # L2 真 ffmpeg：帧数与音频包数逐一对齐、边界处画面/声音连续、各段画面时间偏差一致
     def make_src_lead(target: Path, rate: str, lead: float | None) -> None:
@@ -1024,6 +1073,72 @@ def main() -> int:
         shutil.rmtree(parts_dir(src_c, cs), ignore_errors=True)
         out_c.unlink(missing_ok=True)
         src_c.unlink(missing_ok=True)
+
+    # L5 真 ffmpeg：段尾 -t 与视频链 trim、下一段 -ss 在同一个时基上比（编码器时基 = 源流时基，
+    #     pipeline.encode_cmd 的 stream_time_base，2026-12-31）。两种修复前会丢帧的源，对照组把
+    #     stream_time_base 拿掉（= 修复前的默认 1/帧率 编码器时基）：
+    #     a) 头几帧在网格上、之后时间戳慢漂——用户实证的 4K60 录屏（帧周期 256.005 格，600s
+    #        边界处相位落后 37 格）：头 16 帧量出的网格外推到边界，帧落进切点下方半格之内；
+    #     b) 毫秒时基 MKV（25fps，首帧在 39ms）：相位区间两端算出的候选差 1 格，预测器取了
+    #        较早的——切点比实际首帧的前一帧高 1 格，第 2 条边界起每条丢一帧（规则时间戳的源
+    #        也中招，之前夹具的相位恰好没踩中）
+    cs_l5 = make_cs()
+
+    def run_l5(src: Path, seg: int, stb: bool):
+        real_l5 = aj.run_passthrough
+        if not stb:
+            aj.run_passthrough = lambda *a, **kw: real_l5(*a, **{**kw, "stream_time_base": None})
+        try:
+            out = src.with_name(f"{src.stem}.cf.archive-crf30.mkv")
+            out.unlink(missing_ok=True)
+            shutil.rmtree(parts_dir(src, cs_l5), ignore_errors=True)
+            return run_segmented(probe(src), src, out, cs_l5, seg_secs=seg, log_cb=lambda m: None), out
+        finally:
+            aj.run_passthrough = real_l5
+
+    def make_src_drift(target: Path) -> None:
+        """L5a：12s 60fps MP4，timescale 15360；头 600 帧 = 256×N 格，第 600 帧起整体落后 37 格。
+        夹具自己也要 -enc_time_base 1:15360（"demux" 取的是 lavfi 输入的 1/60，会把偏移取整掉）。"""
+        _build(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-map", "0:v", "-map", "1:a",
+                "-vf", "settb=1/15360,setpts='if(lt(N,600),256*N,256*N-37)'",
+                "-fps_mode", "passthrough", "-enc_time_base:v", "1:15360",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-video_track_timescale", "15360", str(target)])
+
+    def make_src_phase25(target: Path) -> None:
+        """L5b：12s 25fps MKV（毫秒时基），画面比音轨晚 39ms 起——帧在 39+40j ms。"""
+        plain = target.with_name(f"{target.stem}.plain.mp4")
+        _build(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", "12", str(plain)])
+        _build(["-itsoffset", "0.039", "-i", str(plain), "-i", str(plain),
+                "-map", "0:v", "-map", "1:a", "-c", "copy", str(target)])
+        plain.unlink(missing_ok=True)
+
+    for tag, label, maker, ext, seg, fps_l5 in (("a", "慢漂 60fps MP4", make_src_drift, ".mp4", 10, 60),
+                                                ("b", "毫秒时基 MKV 相位 0.98 格", make_src_phase25, ".mkv", 4, 25)):
+        src_l5 = TMP / f"streamtest_l5{ext}"
+        maker(src_l5)
+        sv_l5, sa_l5 = len(_pts(src_l5, "v:0")), len(_packets(src_l5, "a:0"))
+        r_old, out_old = run_l5(src_l5, seg, stb=False)
+        ov_old = sorted(_pts(out_old, "v:0"))
+        check(f"L5{tag} {label} 对照：编码器时基取默认的 1/帧率（修复前）→ 段边界少一帧（{len(ov_old)}/{sv_l5}）",
+              r_old == "ok" and len(ov_old) == sv_l5 - 1 > 0)
+        out_old.unlink(missing_ok=True)
+        r_l5, out_l5 = run_l5(src_l5, seg, stb=True)
+        ov_l5, oa_l5 = sorted(_pts(out_l5, "v:0")), _packets(out_l5, "a:0")
+        gaps_l5 = [b - a for a, b in zip(ov_l5, ov_l5[1:])]
+        check(f"L5{tag} {label}：存档 ok、视频帧数（{len(ov_l5)}）与音频包数（{len(oa_l5)}）都 = 源片"
+              f"（{sv_l5}/{sa_l5}）、相邻帧间隔都在一帧 ±3ms 内（最大 {max(gaps_l5, default=0) * 1000:.1f}ms）",
+              r_l5 == "ok" and len(ov_l5) == sv_l5 > 0 and len(oa_l5) == sa_l5
+              and all(1 / fps_l5 - 0.003 <= g <= 1 / fps_l5 + 0.003 for g in gaps_l5))
+        _verify(f"L5{tag} {label}：严格验证通过", out_l5, src_l5)
+        shutil.rmtree(parts_dir(src_l5, cs_l5), ignore_errors=True)
+        out_l5.unlink(missing_ok=True)
+        src_l5.unlink(missing_ok=True)
 
     # ================= G. 真 ffmpeg：VFR 源 → MKV =================
     # 帧、音频包一个不丢，各段偏移一致。段首落进画面空洞的段（第 2、4 段，段首 3.0s /

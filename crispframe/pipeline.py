@@ -55,6 +55,7 @@ def encode_cmd(
     seek: float | None = None,       # 第一跳寻址点（秒）；None=默认退后 SEEK_BACK
     trim: list[tuple[int, int]] | None = None,   # [(输出视频序号, 流时基格数的截尾阈值)]：
     #                                          视频链上挂 trim=end_pts，帧时间戳 ≥ 阈值的留给下一段
+    stream_time_base: list[int] | None = None,   # 编码器时基跟随源流时基的视频轨（类型内序号，见函数体注释）
 ) -> list[str]:
     """存档直编的 ffmpeg 命令行。run_passthrough 与分段存档开工前的干跑
     （archive_job._video_grid）共用：两边映射必须一模一样——ffmpeg 的时间轴原点
@@ -95,6 +96,14 @@ def encode_cmd(
         cmd += [f"-filter:v:{n_video}", chain]
     # 时基跟随源（ffmpeg 9 已无 -vsync）；重编码视频 + 音轨/字幕按容器策略
     cmd += ["-fps_mode", "passthrough", *(encode.args or [])]
+    # 编码器时基跟随源流时基（分段存档的重编码视频轨）。默认编码器时基是 1/帧率，ffmpeg 送帧进
+    # 编码器前把时间戳就近取整到它——段尾 -t 按取整后的时间判，离切点不到半格（半帧）的帧会被
+    # 本段丢掉，而下一段 -ss 按原始时间戳又嫌它早，两段都不要。时间戳不在帧率网格上的源片
+    # （帧周期 256.005 格的慢漂、时间戳跳变、VFR）头几帧量出的网格外推到段边界就差出这半格
+    # （2026-12-31：4K60 源片 600s 边界少 1 帧）。时基一致后段尾 -t、视频链 trim、下一段 -ss
+    # 在同一个时基上比，每帧恰好归一段，与帧落在哪无关（机制见 archive_job._plan_cuts）
+    for n in stream_time_base or ():
+        cmd += [f"-enc_time_base:v:{n}", "demux"]
     audio = encode.audio_args if encode.audio_args is not None else ["-c:a", "copy"]
     subs = encode.sub_args if encode.sub_args is not None else []
     # 逐流修正排最后：ffmpeg 同一流上后出现的编码选项覆盖先出现的
@@ -119,6 +128,7 @@ def run_passthrough(
     seek: float | None = None,   # 第一跳寻址点（秒）；None=默认退后 SEEK_BACK
     trim: list[tuple[int, int]] | None = None,   # 视频链截尾阈值，见 encode_cmd
     frame_callback=None,         # FFmpeg's first output video frame count in this attempt
+    stream_time_base: list[int] | None = None,   # 编码器时基跟随源流时基的视频轨，见 encode_cmd
 ) -> dict:
     """存档直编：单进程 ffmpeg 解码→编码。
 
@@ -132,11 +142,12 @@ def run_passthrough(
     - offset：输入时间平移（-itsoffset），分段存档用它把源片首帧对齐到编码器
       时间网格（机制见 archive_job._plan_cuts）；start/duration 都是平移后
       时间轴上的值，切点精确到微秒
-    - seek / trim：分段存档给定的寻址点与视频链截尾阈值（机制见 archive_job._plan_cuts）"""
+    - seek / trim / stream_time_base：分段存档给定的寻址点、视频链截尾阈值与编码器时基
+      （机制见 archive_job._plan_cuts）"""
     encode = encode or EncodeConfig()
     cmd = encode_cmd(Path(info.path), encode, start, duration, offset,
                      ["-loglevel", "error", "-progress", "pipe:1"], [str(out_path)],
-                     seek=seek, trim=trim)
+                     seek=seek, trim=trim, stream_time_base=stream_time_base)
 
     started = time.perf_counter()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

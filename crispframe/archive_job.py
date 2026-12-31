@@ -204,7 +204,10 @@ def _video_grid(src: Path, encode: EncodeConfig) -> _Grid | None:
     `filter_raw -> pts:… time_base:…` 是它在视频流时基上的原始 pts。这里用与正式分段
     **完全相同的映射与编码参数**空跑十几帧到 null（映射不一样，ffmpeg 的时间轴原点就不
     一样），读它自己报的数，不去猜它怎么选时基。量不到（调试行格式变了 / 源片解不出
-    画面）返回 None，调用方按名义时长切。"""
+    画面）返回 None，调用方按名义时长切。
+
+    干跑不带 stream_time_base：这里要量的正是 ffmpeg 默认给编码器的网格（1/帧率）与
+    首帧相位；正式分段把编码器时基改成源流时基（run_segmented），帧的格位置不受影响。"""
     try:
         r = subprocess.run(
             encode_cmd(src, encode, log_options=["-loglevel", "debug", "-debug_ts"],
@@ -304,12 +307,18 @@ def _plan_cuts(nominal: list[float], grid: _Grid) -> tuple[list[float], float]:
 
     ffmpeg 分段的三条判定（9.x，按源码与实测）：
     - 段首（重编码的流）：输出侧 -ss 的值先取整到该路流的时基，帧的原始时间戳 ≥ 它才要；
-    - 段尾：送进编码器前每帧时间戳取整到网格（就近），取整后的段内时间 ≥ -t 即停；
+    - 段尾（重编码的流）：送进编码器前每帧时间戳就近取整到编码器时基，取整后的段内时间
+      ≥ -t 即停。正式分段的编码器时基 = 源流时基（-enc_time_base:v demux，见
+      pipeline.encode_cmd 的 stream_time_base），取整不动时间戳：切点那格之前的帧 -t 都留
+      （差整整一格，远大于 -t 按微秒写的舍入），恰好在切点那格上的帧则随 -t 的微秒舍入
+      两可——由下面视频链的 trim 兜住；
     - 流拷贝的流（音轨、原样保留的字幕）：按微秒精确比——第一道拿包的整数 pts 去比取整后
       的阈值，整数 pts 只要在切点之后就必然过得了（与取整方向无关），第二道 dts ≥ 切点。
-    段首按原始时间、段尾按取整后的时间，边界贴着某帧时两边结论相反：该帧原始时间在界前
-    （下一段嫌早不要）、取整后到了界上（这一段的 -t 已经停了）——两边都不要，丢一帧。
-    音轨比画面早半帧以上的源每个边界都中招，23.976fps 的片子第 5 个边界（3000s）中招。
+    编码器时基若是默认的 1/帧率（2026-12-31 之前就是这样），段首按原始时间、段尾按取整后
+    的时间，切点下方半格（半帧）之内的帧两边结论相反：过得了本段的 trim、取整后却到了界上
+    （本段的 -t 已经停了），下一段又嫌它早——两边都不要，丢一帧。时间戳不在帧率网格上的源片
+    就会撞上：帧周期 256.005 格的慢漂（4K60 录屏，600s 边界处相位差 −37 格）、时间戳跳变、
+    VFR——头几帧量出的网格外推到段边界，帧就落进了这半格。
 
     做法：
     - 先用 -itsoffset 把首帧对到整格附近（shift；只平移时间轴、不动音画相对关系）。
@@ -317,10 +326,10 @@ def _plan_cuts(nominal: list[float], grid: _Grid) -> tuple[list[float], float]:
     - 每条边界贴着「下一段首帧」放（首帧前 1 微秒）：这一帧归下一段、在 pts 0 出现，第 2 段
       起的画面与源片分毫不差，挂回的字幕不会错位。首帧位置由 _FrameModel 按干跑量到的头
       几帧预测；预测不了就退到离预计位置一格（流时基）之前，画面最多早一帧；
-    - 段尾不靠 -t 卡帧：每段视频链挂 trim=end_pts，阈值与下一段 -ss 取整后的阈值是同一个
-      时基格（输入寻址点取各路流时基公共周期的整数倍，两段的帧时间戳才对得齐）。于是
-      每帧要么过 trim 留在本段、要么过 -ss 归下一段，恰好一段，与切点离帧多近、预测准不准
-      都无关——预测只决定第 2 段起点落在哪里。"""
+    - 每段视频链挂 trim=end_pts，阈值与下一段 -ss 取整后的阈值是同一个时基格（输入寻址点取
+      各路流时基公共周期的整数倍，两段的帧时间戳才对得齐）：每帧要么过 trim 留在本段、要么
+      过 -ss 归下一段，恰好一段。帧的完整性不依赖帧落在网格上——预测准不准只决定第 2 段
+      起点落在哪里（预测偏了，下一段画面就不从 pts 0 开始，最多早一帧）。"""
     fr, phase, quantum = grid.fr, grid.phase, grid.quantum
     q = quantum * fr                                   # 流时基一格折成多少网格格
     f = phase - math.floor(phase)
@@ -511,19 +520,22 @@ def run_segmented(
         dry.stream_args = [*plan.seg_args, *others]
         grid = _video_grid(src, dry)
     if nominal and grid is None:
-        log("ℹ 量不到源片的编码器时间网格，段边界按名义时长切（个别源片在段边界可能少一帧）")
+        log("ℹ 量不到源片的编码器时间网格，段边界按名义时长切（第 2 段起画面不从 0 开始；帧数不受影响）")
     # 数据流不进分片（-dn），它们的时基不用管
     tbs = [st.time_base for st in streams if st.codec_type != "data" and st.time_base]
     cuts, offset = _plan_cuts(nominal, grid) if grid else (nominal, 0.0)
     seg_bounds = [0.0, *cuts, total_dur + offset]     # 各段起止（平移后的时间轴）
     seek_grid = _seek_grid(tbs)
-    # 要重编的视频轨（类型内序号 → 时基）：段尾靠视频链上的 trim 精确截到下一段起点，
-    # 原样 copy 的（封面图）不能挂过滤器，仍由 -t 卡
+    # 要重编的视频轨（类型内序号）：编码器时基跟随源流时基——段尾 -t 与视频链 trim、下一段 -ss
+    # 在同一个时基上比（见 pipeline.encode_cmd 的 stream_time_base）。其中量到时基的再挂视频链
+    # trim=end_pts 精确截到下一段起点；原样 copy 的（封面图）不能挂过滤器，仍由 -t 卡。
+    # 流布局探测不到时按主视频轨（第 0 路）算，与通用策略一致
     seg_args = plan.seg_args or []
     copied = {int(a.split(":")[2]) for n, a in enumerate(seg_args)
               if a.startswith("-c:v:") and n + 1 < len(seg_args) and seg_args[n + 1] == "copy"}
-    enc_videos = [(k, st.time_base) for k, st in enumerate(s for s in streams if s.codec_type == "video")
-                  if k not in copied and st.time_base]
+    videos = [st for st in streams if st.codec_type == "video"]
+    enc_tb_videos = [k for k, st in enumerate(videos) if k not in copied] or [plan.main_video]
+    enc_videos = [(k, st.time_base) for k, st in enumerate(videos) if k not in copied and st.time_base]
 
     fp = fingerprint(src, cs, info)
     src_id = file_id(src)
@@ -656,7 +668,7 @@ def run_segmented(
                     result = run_passthrough(
                         info, part, encode=encode,
                         start=seg_start, duration=seg_dur, offset=offset,
-                        seek=seek, trim=trim,
+                        seek=seek, trim=trim, stream_time_base=enc_tb_videos,
                         progress_callback=on_progress,
                         cancel_check=cancel_check,
                         process_hook=on_process,

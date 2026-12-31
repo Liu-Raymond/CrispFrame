@@ -43,7 +43,9 @@ def patch_run(scheduler):
     fake 只落一个占位段文件让编排流程走通。"""
     calls = {"presets": [], "stream_args": None, "n": 0, "merge": 0, "merge_cmd": [],
              "merge_cmds": [], "manifest": "", "parts_txt": "", "precheck": 0,
-             "grid": 0, "grid_cmd": [], "ranges": [], "audio_args": None, "precheck_cmds": []}   # grid*：量时间网格的干跑；ranges：各段 (起点, -t, -itsoffset)
+             "grid": 0, "grid_cmd": [], "ranges": [], "audio_args": None, "precheck_cmds": [],
+             "stb": []}   # grid*：量时间网格的干跑；ranges：各段 (起点, -t, -itsoffset)；
+                          # stb：各段 run_passthrough 收到的 stream_time_base（编码器时基跟随源流时基的视频轨）
 
     class _R:
         returncode = 0
@@ -56,6 +58,7 @@ def patch_run(scheduler):
         calls["audio_args"] = list(encode.audio_args or [])
         calls["ranges"].append((kw.get("start"), kw.get("duration"), kw.get("offset"),
                                 kw.get("seek"), list(kw.get("trim") or [])))
+        calls["stb"].append(list(kw.get("stream_time_base") or []))
         e = scheduler(calls["n"])
         calls["n"] += 1
         if e is not None:
@@ -163,6 +166,7 @@ def main() -> int:
     r, logs = run_one(None)
     check("逐流修正透传到 EncodeConfig.stream_args",
           r == "ok" and calls["stream_args"] == ["-c:v:1", "copy", "-map", "-0:s:0"])
+    check("编码器时基跟随源流时基的只有重编码的主视频轨（copy 的封面图不给）", calls["stb"] == [[0]])
     merge_cmd = calls["merge_cmd"]
     i = merge_cmd.index("-c:s:0")
     check("合并命令从源片（输入 1）取字幕并转 srt，排在 -c copy 之后",
@@ -253,10 +257,11 @@ def main() -> int:
     (s0, d0, o0, _, trim0), (s1, d1, o1, _, trim1), (s2, d2, o2, _, trim2) = calls["ranges"]
     check("量到网格：3 段 ok、干跑一次、不带「量不到」说明",
           r == "ok" and calls["grid"] == 1 and not any("量不到" in s for s in logs))
-    check("干跑与正式分段同一套映射（-map 0）、只跑 16 帧、不动时间轴",
+    check("干跑与正式分段同一套映射（-map 0）、只跑 16 帧、不动时间轴、不带编码器时基（要量的就是默认的 1/帧率 网格）",
           calls["grid_cmd"][calls["grid_cmd"].index("-map") + 1] == "0"
           and calls["grid_cmd"][calls["grid_cmd"].index("-frames:v") + 1] == "16"
-          and "-itsoffset" not in calls["grid_cmd"] and "-debug_ts" in calls["grid_cmd"])
+          and "-itsoffset" not in calls["grid_cmd"] and "-debug_ts" in calls["grid_cmd"]
+          and "-enc_time_base" not in calls["grid_cmd"])
     # 首帧相位 0.5566 格 → 理想平移 (1-0.5566)/24 = 18.475ms；-itsoffset 会被 ffmpeg 量化到
     # 视频流时基（毫秒），这里先自己量化成 18ms，帧落在整格旁哪里才是确定的
     check("各段都带同一个 -itsoffset = 理想平移量量化到流时基（18.475ms → 18ms）",
@@ -270,7 +275,8 @@ def main() -> int:
           calls["parts_txt"] == f"file 'part0000.mkv'\nduration {d0:.6f}\n"
           f"file 'part0001.mkv'\nduration {d1:.6f}\n"
           f"file 'part0002.mkv'\nduration {INFO.duration + o0 - s2:.6f}\n")
-    check("流布局探测不到时基 → 段尾不挂 trim（退回只靠 -t）", trim0 == [] and trim1 == [] and trim2 == [])
+    check("流布局探测不到时基 → 段尾不挂 trim（退回只靠 -t），编码器时基仍跟随主视频轨（第 0 路）",
+          trim0 == [] and trim1 == [] and trim2 == [] and calls["stb"] == [[0], [0], [0]])
     OUT.unlink(missing_ok=True)
 
     # 3f3. 量到网格 + 知道各路流时基（视频 1/1000、音频 1/44100，公共周期 1/100 秒）：
@@ -295,6 +301,7 @@ def main() -> int:
         check("3f3 trim 阈值 = (下一段起点 − 寻址点) 取整到视频时基",
               all(rg[i][4][0][1] == aj._ticks(round(rg[i + 1][0] * 1e6) - round(rg[i][3] * 1e6), (1, 1000))
                   for i in range(3)))
+        check("3f3 每段都把编码器时基设成源流时基（重编码的视频轨 0）", calls["stb"] == [[0]] * 4)
 
         # 3f4. 音轨转码模式：成品音轨在合并时直接从源片整条转码（-map 1:a:0），分片里的音轨
         #      只是流拷贝。流拷贝的分片个个带着源片的 CodecDelay，解复用器给每个分片首包挂
